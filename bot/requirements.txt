@@ -3,3 +3,4 @@ mistune==2.0.5
 openai
 lingua-language-detector
 Pillow
+ruff  # validate.sh check 2b (static errors only); not imported by the bot

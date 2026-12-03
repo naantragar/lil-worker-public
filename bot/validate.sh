@@ -43,6 +43,27 @@ else
   FAIL=true
 fi
 
+# --- Check 2b: Static errors (ruff, plain bugs only) ---
+# py_compile + the import above only touch module level: a typo'd name inside a handler compiles,
+# imports, and crashes the first time that handler runs. ruff sees it statically, in ~0.1 s.
+# Deliberately only definite errors (undefined / misused names, syntax) - no style, no complexity,
+# so this never blocks a restart over taste. B023 was tried and rejected: all 10 hits in the repo
+# (03.12.2026) were closures called within the same iteration, i.e. noise.
+RUFF="$SCRIPT_DIR/.venv/bin/ruff"
+echo -n "[2b] Static errors (ruff)... "
+if [ -x "$RUFF" ]; then
+  if RUFF_OUT=$("$RUFF" check --no-cache --isolated --select E9,F63,F7,F82 \
+                --output-format concise "$SCRIPT_DIR"/*.py 2>&1); then
+    echo "OK"
+  else
+    echo "FAIL"
+    echo "$RUFF_OUT"
+    FAIL=true
+  fi
+else
+  echo "SKIP (ruff not installed: $SCRIPT_DIR/.venv/bin/pip install ruff)"
+fi
+
 # --- Deep checks (level 2) ---
 if [ "$DEEP" = true ]; then
 

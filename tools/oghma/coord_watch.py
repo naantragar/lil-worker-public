@@ -197,9 +197,13 @@ def main() -> int:
             sys.exit(f"не розібрав день: {a.day!r}")
         if d.year == 1900:
             d = d.replace(year=datetime.now().year)
-        cut_h, cut_m = (int(x) for x in report.WINDOW_CUT.split(":"))
-        hi = d.replace(hour=cut_h, minute=cut_m, second=0, microsecond=0)
-        lo = hi - timedelta(days=1)
+        def cut_of(day: datetime) -> datetime:
+            h, m = (int(x) for x in report.day_params(f"{day:%Y-%m-%d}")[0].split(":"))
+            return day.replace(hour=h, minute=m, second=0, microsecond=0)
+        hi = cut_of(d)
+        # Starts where the PREVIOUS day's check ended, not simply 24 h back: on the day the cut moved
+        # (03.12.2026, 14:30 -> 15:00) that is 02.12 14:30, so the half hour between is checked.
+        lo = cut_of(d - timedelta(days=1))
         tag = f"вікно звіту {lo:%d.%m %H:%M} - {hi:%d.%m %H:%M}"
         ev_path = Path(a.events) if a.events else OUT / f"ZVIT_{d:%d.%m}_events.json"
         if ev_path.exists():

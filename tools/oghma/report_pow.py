@@ -11,7 +11,7 @@ our soldier, their own deserter, an «ally» of another unit - telling those apa
     python3 tools/upstream/report_pow.py 22.11 [--model claude-opus-5-5] [--detect-only]
 
 1. Detection, no model, always: speech, analyst marks and report lines are searched for captivity
-   words over the report window (+ the lead-in hour). Nothing found -> one line, done. One hit is
+   words over the report window (+ its lead-in, run.day_params). Nothing found -> one line, done. One hit is
    enough to go on (owner: threshold = any mention).
 2. Each hit is grown into a THREAD: the same channels three hours either side, plus every intercept
    of the window where the thread's callsigns are heard. The report lines resting on those
@@ -122,9 +122,10 @@ def day_of(s: str) -> datetime:
 
 
 def window(d: datetime) -> tuple[datetime, datetime]:
-    h, m = (int(x) for x in report.WINDOW_CUT.split(":"))
+    cut, _stamp, lead = report.day_params(f"{d:%Y-%m-%d}")
+    h, m = (int(x) for x in cut.split(":"))
     hi = d.replace(hour=h, minute=m, second=0, microsecond=0)
-    return hi - timedelta(days=1, minutes=report.WINDOW_LEAD_IN_MIN), hi
+    return hi - timedelta(days=1, minutes=lead), hi
 
 
 def air(rec: dict) -> datetime | None:

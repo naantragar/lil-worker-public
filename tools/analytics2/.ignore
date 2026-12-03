@@ -1,0 +1,7 @@
+# Search-only ignore (ripgrep / the Grep tool read this; git does NOT): the snapshots stay
+# tracked and on disk, they just stop burying a hit in the live run.py under ~190 stale copies.
+# It lives HERE, not at the repo root, on purpose: the Grep tool does not read ignore files in
+# parent directories, so a root .ignore was skipped whenever the search started at this dir.
+# Search them deliberately: rg --no-ignore-dot <pattern> tools/analytics2/.versions
+# What they are and how to roll back from them: ROLLBACK.md.
+.versions/

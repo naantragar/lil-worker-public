@@ -11,7 +11,7 @@ The estimate (agreed 18.11.2026 on a dry run - 28/37/306/1177 for 18.11):
     barely move from day to day (nets 22-35, freqs 32-47, correspondents 290-351, intercepts
     1131-1368 over 10-17.11), far less than our own count does;
   * pulled HALF-way towards our own count: k = 1 + 0.5 * (ours / ours_avg - 1), where `ours` is
-    Invisible Hand + AllInARow intercepts by AIR time in the report window (14:30 -> 14:30) of the
+    Invisible Hand + AllInARow intercepts by AIR time in the report window (WINDOW_CUT -> WINDOW_CUT, run.py) of the
     day, and `ours_avg` the same count over the days of those real footers. Half, because the real
     footers follow our count only weakly (14.11 ours low / theirs high, 15.11 the opposite);
   * period line: «з <day-1> 15:MM:SS по <day> 15:MM:SS», the SAME time both ends (as in every real
@@ -38,6 +38,10 @@ OUT = REPO / "knowledge" / "upstream" / "reports_out"
 DB = Path("~/wa-monitor/messages.db")
 sys.path.insert(0, str(REPO / "tools"))
 from intercept_parse import parse_message  # noqa: E402
+# the report window's cut lives in run.py; read it as text so importing run.py's heavy module
+# (and its argparse/env side effects) is not needed here
+WINDOW_CUT = re.search(r'^WINDOW_CUT = "(\d\d:\d\d)"', (Path(__file__).parent / "run.py").read_text(),
+                       re.M).group(1)
 
 KYIV = ZoneInfo("Europe/Kyiv")
 GROUPS = ("Invisible Hand", "AllInARow")
@@ -69,7 +73,8 @@ def real_footers() -> list[tuple[datetime, Path, list[int]]]:
 
 
 def our_count(day: datetime, con) -> int:
-    hi = day.replace(hour=14, minute=30)
+    h, m = (int(x) for x in WINDOW_CUT.split(":"))
+    hi = day.replace(hour=h, minute=m)
     lo = hi - timedelta(days=1)
     t0 = int((lo - timedelta(hours=6)).replace(tzinfo=KYIV).timestamp() * 1000)
     t1 = int((hi + timedelta(hours=6)).replace(tzinfo=KYIV).timestamp() * 1000)

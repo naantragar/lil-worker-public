@@ -60,7 +60,13 @@ MARGIN_HOURS = 6          # how far past the window to look for late POSTINGS
 # What that costs at each setting, counted as intercepts that missed their own report AND fell
 # outside the next window's lead-in, i.e. lost from every report: 30 min → 6 of 12 798; 60 min → 0;
 # 120 min → 0. An hour closes the hole completely, so there is no reason to pay for two.
-WINDOW_LEAD_IN_MIN = 60
+# Cut 60 → 15 on 03.12.2026 (owner): re-measured over 14 days, air -> posted is median 1.4 min,
+# p99 10.8, and 0.2% arrive later than 15 min; the August lag is gone. The hour now only printed
+# 6-7 events a day twice, in two neighbouring reports. 15 min still covers p99 with room.
+WINDOW_LEAD_IN_MIN = 15
+# The day the cut moved 14:30 -> 15:00: the 02.12 report ended at 14:30, so the 03.12 one must start
+# there, not at 14:45, or 02.12 14:30-14:45 is in no report. Minimum lead-in for that day only.
+LEAD_IN_FLOOR = {"2026-12-03": 30}
 # "A report FOR the 20th" is the 24 hours ending on the 20th. Two constants, and since 16.10.2026
 # they are the SAME hour again — the owner's decision: the report is now made on 14:30, and the
 # paper says the hour it was actually made for.
@@ -74,8 +80,25 @@ WINDOW_LEAD_IN_MIN = 60
 # recipients read the situation as being reported at. That split is over, but the two constants stay
 # separate so the same thing can be done again without touching anything else. **If they ever differ
 # again, the run's first line is what tells them apart — it prints both, every time.**
-WINDOW_CUT = "14:30"
-REPORT_STAMP = "14:30"
+# 03.12.2026, owner: the day is 15:00 -> 15:00 again, window and paper alike (was 14:30 since
+# 16.10.2026). Measured the same day over 14 days (20 353 intercepts of our two groups): air time
+# -> posted in the group is median 1.4 min, p99 10.8, max 57; for intercepts aired 14:30-15:00 the
+# max was 8 min. The collector itself adds ~1 s (05.09). So a run started at 15:05+ sees the whole
+# window; the "25-30 min collector lag" in older comments below is an August figure, no longer true.
+WINDOW_CUT = "15:00"
+REPORT_STAMP = "15:00"
+# A day built before the 03.12.2026 switch keeps the parameters it was built with, so that a
+# --render-only of it (or coord_watch / report_pow over it) reproduces THAT document instead of
+# silently restamping it «на 15:00» over a different window.
+SWITCH_DAY = "2026-12-03"
+LEGACY_PARAMS = ("14:30", "14:30", 60)
+
+
+def day_params(day_iso: str) -> tuple[str, str, int]:
+    """(window cut, printed stamp, lead-in minutes) for the report of day YYYY-MM-DD."""
+    if day_iso < SWITCH_DAY:
+        return LEGACY_PARAMS
+    return WINDOW_CUT, REPORT_STAMP, max(WINDOW_LEAD_IN_MIN, LEAD_IN_FLOOR.get(day_iso, 0))
 DEFAULT_BAND = "ЗАЛІЗНИЧНЕ-ЗАГІРНЕ"
 MAX_CHUNK_CHARS = 16000   # estimated body; renders to ~19k, the size band with the best yield
 OVERLAP = 3               # intercepts repeated across a seam so a straddling event stays whole
@@ -2837,14 +2860,38 @@ def snapshot() -> str:
     return vid
 
 
+MAPSHOT = HERE.parent / "upstream" / "mapshot"
+
+
+def add_map_snapshots(docx: Path) -> None:
+    """A satellite snapshot under every line with an MGRS coordinate (owner, 03.12.2026).
+
+    Runs in its own venv as a separate process and can only ever ADD pictures: it replaces the docx
+    only if every word of the text is unchanged, and any failure leaves the report as written. РЕР
+    inherits the pictures - attach_footer keeps every part of the ZVIT. Off switch:
+    tools/upstream/mapshot/config.json {"enabled": false}. Spec: knowledge/upstream/report-map-snapshots.md
+    """
+    py = MAPSHOT / ".venv" / "bin" / "python"
+    if not py.exists():
+        print("знімки: нема tools/upstream/mapshot/.venv - звіт без знімків", file=sys.stderr)
+        return
+    try:
+        r = subprocess.run([str(py), str(MAPSHOT / "add_maps.py"), str(docx)],
+                           capture_output=True, text=True, timeout=900)
+        for line in (r.stderr + r.stdout).strip().splitlines():  # skipped points first, the summary last
+            print(line, file=sys.stderr)
+    except Exception as e:                      # noqa: BLE001 — a picture must never cost a report
+        print(f"знімки НЕ вставлено: {e!r} - звіт без знімків", file=sys.stderr)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     # `--day 2026-08-20` IS the normal way to call this. "Звіт на 20 серпня" means one fixed thing —
-    # 19.08 14:30 → 20.08 14:30 — and computing that by hand every time is an invitation to get the
-    # window, the stamp or the filename out of step with each other. Given the day, all three are
-    # derived from one number and cannot disagree.
+    # 19.08 15:00 → 20.08 15:00 (14:30 for days before 03.12.2026, see day_params) — and computing
+    # that by hand every time is an invitation to get the window, the stamp or the filename out of
+    # step with each other. Given the day, all three are derived from one number and cannot disagree.
     ap.add_argument("--day", help="report day, YYYY-MM-DD or DD.MM.YYYY: window is the 24 h ending "
-                                  "at 14:30 of that day")
+                                  "at WINDOW_CUT (15:00) of that day")
     ap.add_argument("--from", dest="dt_from")
     ap.add_argument("--to", dest="dt_to")
     ap.add_argument("--band", default=DEFAULT_BAND)
@@ -2877,14 +2924,16 @@ def main() -> None:
                     help="add our role register (roles.db) to the block headers for this run")
     ap.add_argument("--render-only", action="store_true",
                     help="rebuild the files from an existing <out>_events.json, no model calls")
-    # The collector lags 25-30 minutes behind the group, so the last half hour of a window closing at
-    # 14:30 has usually not arrived when the report is made. The answer is not a gate that asks
+    # (History, August 2026; re-measured 03.12.2026 the lag is ~1.4 min median, see WINDOW_LEAD_IN_MIN.)
+    # The collector lagged 25-30 minutes behind the group, so the last half hour of a window closing at
+    # 14:30 had usually not arrived when the report was made. The answer is not a gate that asks
     # whether to proceed — it is to start the window half an hour EARLIER than it says. What the
     # previous report missed off its end, this one picks up off its start. Nothing is lost, the price
     # is that consecutive reports can repeat an event from that overlap, and that is the cheaper
     # error. One constant, applied always, nothing to remember and nothing to decide.
-    ap.add_argument("--lead-in", type=int, default=WINDOW_LEAD_IN_MIN,
-                    help="minutes to extend the START of the window by (0 disables)")
+    ap.add_argument("--lead-in", type=int, default=None,
+                    help="minutes to extend the START of the window by (0 disables; default "
+                         "from day_params: 15, 30 on 03.12.2026, 60 for days before it)")
     a = ap.parse_args()
     if a.roles_register:
         global ROLES_REGISTER
@@ -2902,11 +2951,21 @@ def main() -> None:
                 d = None
         if d is None:
             sys.exit(f"не розібрав дату: {a.day!r} (треба YYYY-MM-DD або DD.MM.YYYY)")
-        a.dt_to = f"{d:%Y-%m-%d} {WINDOW_CUT}"
-        a.dt_from = f"{d - timedelta(days=1):%Y-%m-%d} {WINDOW_CUT}"
+        cut, stamp, lead = day_params(f"{d:%Y-%m-%d}")
+        global REPORT_STAMP
+        REPORT_STAMP = stamp            # read by the renderer for the document's third line
+        if a.lead_in is None:
+            a.lead_in = lead
+        a.dt_to = f"{d:%Y-%m-%d} {cut}"
+        a.dt_from = f"{d - timedelta(days=1):%Y-%m-%d} {cut}"
         a.out = a.out or f"ZVIT_{d:%d.%m}"
     elif not (a.dt_from and a.dt_to and a.out):
         sys.exit("треба або --day, або всі три: --from --to --out")
+    else:
+        # an explicit window ending on a pre-switch day keeps that day's printed stamp
+        REPORT_STAMP = day_params(a.dt_to[:10])[1]
+    if a.lead_in is None:
+        a.lead_in = WINDOW_LEAD_IN_MIN
 
     print(f"звіт: у документі штамп {REPORT_STAMP}, РЕАЛЬНЕ вікно {a.dt_from} - {a.dt_to}"
           f"   файл {a.out}", file=sys.stderr)
@@ -2915,7 +2974,7 @@ def main() -> None:
     read_from = f"{lo:%Y-%m-%d %H:%M}"
     if a.lead_in:
         print(f"вікно {a.dt_from} - {a.dt_to}, читаємо з {read_from} "
-              f"(перекриття {a.lead_in} хв на затримку колектора)", file=sys.stderr)
+              f"(перекриття {a.lead_in} хв на пізні публікації)", file=sys.stderr)
     check_coverage(a.dt_to, allow_stale=a.allow_stale or a.render_only)
     recs = fetch(read_from, a.dt_to)
     units = units_of_work(recs)
@@ -3136,6 +3195,8 @@ def finish(a, recs: list[dict], units: list[dict], events: list[dict],
     except Exception as e:                      # a failed export must not lose the run
         print(f"docx не вийшов: {e!r}", file=sys.stderr)
         docx = None
+    if docx:
+        add_map_snapshots(docx)
     print(f"\nподій: {len(events)}   мереж у звіті: "
           f"{len({e.get('_net') for e in events} - set(unattr))}   "
           f"час моделі: {spent:.0f}s\nзвіт: {out}" + (f"\ndocx: {docx}" if docx else ""),
