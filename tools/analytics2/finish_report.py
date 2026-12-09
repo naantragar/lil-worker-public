@@ -49,7 +49,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from make_footer import INBOX, OUT, PERIOD_RE, T_RE, real_footers  # noqa: E402
+from make_footer import OUT, PERIOD_RE, T_RE, real_footers  # noqa: E402
 
 PERIOD_END_RE = re.compile(r"по (\d{2})\.(\d{2})\.(\d{4})")
 

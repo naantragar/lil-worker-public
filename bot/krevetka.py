@@ -34,7 +34,7 @@ import mistune
 import openai
 from lingua import Language, LanguageDetectorBuilder
 from aiogram import Bot, Dispatcher, Router, F
-from aiogram.types import Message, FSInputFile
+from aiogram.types import Message, FSInputFile, InputRichMessage
 from aiogram.filters import Command
 from aiogram.enums import ChatAction
 from aiogram.client.default import DefaultBotProperties
@@ -809,9 +809,8 @@ async def _run_turn(user_id: int, full_text: str, reply_msg: Message, bot: Bot,
     cleaned_response, voice_blocks = extract_voice_blocks(response_no_files)
 
     if cleaned_response:
-        response_html = markdown_to_telegram_html(cleaned_response)
-        logger.info(f"Sending final: {len(response_html)} chars")
-        await send_long_message(reply_msg, response_html)
+        logger.info(f"Sending final: {len(cleaned_response)} chars")
+        await send_answer(reply_msg, cleaned_response)
 
     # Send voice messages with record_voice animation
     for vb_lang, vb_text, vb_speed in voice_blocks:
@@ -1008,6 +1007,23 @@ class TelegramRenderer(mistune.HTMLRenderer):
     def image(self, src, alt='', title=None):
         return f"[Image: {alt}]"
 
+    # Raw HTML in the model's text passes through (escape=False), and Telegram rejects the WHOLE
+    # message on any tag it does not know — a placeholder like «<id>» in prose did exactly that
+    # three times on 09.12.2026, and the plain retry showed raw <b> tags. Keep the tags Telegram
+    # supports, show everything else literally.
+    _TG_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "a", "code", "pre",
+                "blockquote", "tg-spoiler", "span", "tg-emoji", "br"}
+
+    def _raw_html(self, raw):
+        m = re.match(r"\s*</?\s*([a-zA-Z][a-zA-Z0-9-]*)", raw or "")
+        return raw if (m and m.group(1).lower() in self._TG_TAGS) else html.escape(raw or "")
+
+    def inline_html(self, html_text):
+        return self._raw_html(html_text)
+
+    def block_html(self, html_text):
+        return self._raw_html(html_text)
+
     def block_quote(self, text):
         return f"<blockquote>{text}</blockquote>\n"
 
@@ -1184,6 +1200,65 @@ async def send_long_message(message: Message, text: str):
             logger.warning("Failed to send with HTML, retrying plain")
             status = await _deliver(message, part, html=False, attempts=FLOOD_ATTEMPTS)
         if status != "sent":
+            logger.error(f"Dropped a {len(part)}-char part of the answer ({status})")
+
+
+# ── Rich messages (Bot API 10.1+, owner 09.12.2026) ──────────────────────────
+# The answer goes to Telegram as RAW Markdown through sendRichMessage, and Telegram renders it
+# itself: real headings, `---` dividers, real tables (scroll sideways on a phone), <details>
+# collapsible blocks, quotes, ==marks==, task lists, 32768 chars per message. Our own
+# mistune → HTML converter stays only as the fallback, because it is what broke here: no tables,
+# no dividers, and a stray «<word>» in the text made Telegram reject the whole HTML message, so the
+# plain retry showed raw <b> tags (09.12.2026, three answers in one night).
+# Off switch, no restart: create bot/rich_messages.off — every answer goes the old way again.
+# Progress lines (send_notification) stay on the old path on purpose: short, one-line, proven.
+RICH_LIMIT = 30000          # under the 32768 cap, with room for what Telegram counts differently
+RICH_OFF_FILE = Path(__file__).resolve().parent / "rich_messages.off"
+
+
+async def _deliver_rich(message: Message, md_text: str, *, attempts: int,
+                        silent: bool = False) -> str:
+    """Send ONE rich message from Markdown. Same contract as `_deliver`: never raises, and
+    "network" is never "rejected" (a transport failure may have delivered it already)."""
+    for attempt in range(1, attempts + 1):
+        try:
+            await message.bot.send_rich_message(
+                chat_id=message.chat.id,
+                rich_message=InputRichMessage(markdown=md_text),
+                disable_notification=silent or None,
+            )
+            return "sent"
+        except TelegramRetryAfter as e:
+            if attempt == attempts:
+                break
+            wait = min(float(e.retry_after or 5) + 0.5, FLOOD_MAX_WAIT)
+            logger.warning(f"Flood control on rich (attempt {attempt}/{attempts}): sleeping {wait:.1f}s")
+            await asyncio.sleep(wait)
+        except TelegramNetworkError as e:
+            if attempt == attempts:
+                logger.warning(f"Rich: network error, giving up after {attempts}: {type(e).__name__}: {e}")
+                return "network"
+            await asyncio.sleep(min(2.0 * attempt, FLOOD_MAX_WAIT))
+        except Exception as e:
+            logger.warning(f"Telegram rejected a rich message: {type(e).__name__}: {e}")
+            return "rejected"
+    return "flooded"
+
+
+async def send_answer(message: Message, md_text: str):
+    """The answer, from the model's Markdown. Rich message first; if Telegram REJECTS it (an old
+    limit, 500 blocks, a markup it refuses), that part goes the old HTML way. Never raises."""
+    if RICH_OFF_FILE.exists():
+        await send_long_message(message, markdown_to_telegram_html(md_text))
+        return
+    for part in split_message(md_text, RICH_LIMIT):
+        if not part.strip():
+            continue
+        status = await _deliver_rich(message, part, attempts=FLOOD_ATTEMPTS)
+        if status == "rejected":
+            logger.warning(f"Rich rejected, sending this {len(part)}-char part the old way")
+            await send_long_message(message, markdown_to_telegram_html(part))
+        elif status != "sent":
             logger.error(f"Dropped a {len(part)}-char part of the answer ({status})")
 
 
@@ -2849,8 +2924,7 @@ async def _flush_photo_buffer(user_id: int, bot: Bot, delay: float = PHOTO_DEBOU
     cleaned_response, voice_blocks = extract_voice_blocks(response_no_files)
 
     if cleaned_response:
-        response_html = markdown_to_telegram_html(cleaned_response)
-        await send_long_message(reply_msg, response_html)
+        await send_answer(reply_msg, cleaned_response)
 
     for vb_lang, vb_text, vb_speed in voice_blocks:
         await send_voice_with_indicator(reply_msg, bot, vb_text, vb_lang, user_id, speed=vb_speed)
@@ -3044,8 +3118,7 @@ async def handle_voice(message: Message, bot: Bot):
     cleaned_response, voice_blocks = extract_voice_blocks(response_no_files)
 
     if cleaned_response:
-        response_html = markdown_to_telegram_html(cleaned_response)
-        await send_long_message(message, response_html)
+        await send_answer(message, cleaned_response)
 
     for vb_lang, vb_text, vb_speed in voice_blocks:
         await send_voice_with_indicator(message, bot, vb_text, vb_lang, user_id, speed=vb_speed)
@@ -3137,7 +3210,7 @@ async def _run_doc_turn(user_id: int, batch: dict, bot: Bot):
     cleaned_response, voice_blocks = extract_voice_blocks(response_no_files)
 
     if cleaned_response:
-        await send_long_message(message, markdown_to_telegram_html(cleaned_response))
+        await send_answer(message, cleaned_response)
 
     for vb_lang, vb_text, vb_speed in voice_blocks:
         await send_voice_with_indicator(message, bot, vb_text, vb_lang, user_id, speed=vb_speed)
@@ -3396,7 +3469,7 @@ async def _wake_and_report(bot: Bot, job_dir: Path, spec: dict, status: str) -> 
         response_no_files, file_paths = extract_file_blocks(response)
         cleaned, _voice = extract_voice_blocks(response_no_files)
         if cleaned:
-            await send_long_message(lead, markdown_to_telegram_html(cleaned))
+            await send_answer(lead, cleaned)
         await send_files(lead, streamed_files + file_paths)
         # "The turn did not crash" is NOT the same as "the owner was told something". An empty
         # reasoning result used to still report success, so the raw-dump fallback never fired and
@@ -3523,6 +3596,16 @@ async def _notify_finished_jobs(bot: Bot) -> None:
                 logger.warning(f"job {job_dir.name}: cancel notice failed, will retry: {e}")
                 continue
             notified.write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+            continue
+
+        # A QUIET job (registry `"quiet": true` → job_ctl --quiet-on-success) reports only a failure.
+        # A clean finish is marked delivered and nothing is sent — no wake report, no follow-up — so
+        # it ages out like any delivered job. Owner, 09.12.2026: after_footer.sh's report used to
+        # land after the РЕР message and broke «the file comes last». `failed` (incl. reaped) falls
+        # through to the normal path below.
+        if status == "done" and spec.get("quiet_on_success"):
+            notified.write_text(f"quiet-ok:{time.strftime('%Y-%m-%dT%H:%M:%S%z')}")
+            logger.info(f"job {job_dir.name}: done, quiet on success — nothing sent")
             continue
 
         if spec.get("wake"):

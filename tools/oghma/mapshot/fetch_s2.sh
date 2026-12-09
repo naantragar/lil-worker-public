@@ -21,6 +21,11 @@ SCENES=(
   "37/U/CP/2026/8/S2B_T37UCP_20260823T084141_L2A"
   "37/T/CN/2026/8/S2A_T37TCN_20260817T082749_L2A"
   "37/U/CP/2026/8/S2C_T37UCP_20260825T083329_L2A"
+  # 04.12.2026 (owner): Patagonia fixes south of Пологи fell outside the set - 37TCM had no scene and
+  # the 37TBM area is imaged as 36TYS. Same 25.08 S2C pass as 37UCP, cloud < 0.5%, no-data 0%.
+  # Checked: with these two, every MGRS point in Patagonia/our groups for 90 days gets a whole frame.
+  "37/T/CM/2026/8/S2C_T37TCM_20260825T083329_L2A"
+  "36/T/YS/2026/8/S2C_T36TYS_20260825T083329_L2A"
 )
 mkdir -p "$DEST"
 for s in "${SCENES[@]}"; do

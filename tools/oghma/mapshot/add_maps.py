@@ -6,7 +6,9 @@
 A SYNC, not an add (owner, 03.12.2026: a report is often changed after it was built, footer
 included): our old pictures (tagged "mapshot:<MGRS>") are removed and the set is rebuilt from the
 text as it is now. A new coordinate gets its picture, a changed one gets the right one, a deleted
-line takes its picture with it. Run twice = same result (pictures are cached).
+line takes its picture with it. Run twice = the same pictures in the same places (cached; the zip
+bytes may differ in an internal image name). Coordinate pictures and belt pictures (config "belts")
+are synced together; if the belt step fails in any way, the sync is redone with coordinates only.
 
 Called by tools/analytics2/run.py after it writes ZVIT_DD.MM.docx and by finish_report.py on the
 РЕР it builds, so every rebuild re-syncs. Spec: knowledge/upstream/report-map-snapshots.md.
@@ -59,11 +61,26 @@ def normalise(p: Path) -> None:
     _scrub_attrs(p)
 
 
-def run_sync(doc: Path, out: Path, strip_only: bool):
+def report_day(name: str):
+    """The report day from the file name (belt pictures v2 read that day's source intercepts)."""
+    m = re.search(r"(?:ZVIT|РЕР)_(\d\d\.\d\d)", name)
+    return m.group(1) if m else None
+
+
+def belts_on() -> bool:
+    try:
+        return bool(json.loads(CONFIG.read_text()).get("belts", True)) if CONFIG.exists() else True
+    except ValueError:
+        return True
+
+
+def run_sync(doc: Path, out: Path, strip_only: bool, belts: bool):
     cmd = [sys.executable, str(HERE / "insert_shots.py"), str(doc), str(out)]
+    if not belts:
+        cmd.append("--no-belts")
     r = subprocess.run(cmd + (["--strip-only"] if strip_only else []),
                        capture_output=True, text=True, timeout=600)
-    for line in r.stderr.splitlines():          # skipped coordinates are worth seeing in the run log
+    for line in r.stderr.splitlines():          # skipped coordinates / belts are worth seeing in the run log
         if line.startswith("ПРОПУЩЕНО"):
             print(f"знімки: {line}", file=sys.stderr)
     ok = r.returncode == 0 and out.exists()
@@ -76,20 +93,36 @@ def place(doc: Path, work: Path, strip_only: bool) -> str | None:
     from docx import Document
     from insert_shots import audit
     out = work / doc.name
-    ok, info = run_sync(doc, out, strip_only)
-    if ok and words(out) != words(doc):
-        ok, info = False, "текст звіту змінився б"
-    if ok and not strip_only:
-        problems, _ = audit(Document(out))
-        if problems:
-            ok, info = False, "перевірка не пройшла: " + "; ".join(problems[:3])
+    belts = belts_on()                          # read ONCE: sync and audit must agree on it
+
+    def attempt(belts):
+        try:
+            ok, info = run_sync(doc, out, strip_only, belts)
+            if ok and words(out) != words(doc):
+                ok, info = False, "текст звіту змінився б"
+            if ok and not strip_only:
+                problems, _ = audit(Document(out), belts, report_day(doc.name))
+                if problems:
+                    ok, info = False, "перевірка не пройшла: " + "; ".join(problems[:3])
+        except Exception as e:  # noqa: BLE001 - incl. a timeout: falls through to the fallbacks below
+            ok, info = False, repr(e)
+        return ok, info
+
+    ok, info = attempt(belts)
     if ok:
         return info
     print(f"знімки НЕ синхронізовано: {info}", file=sys.stderr)
+    if belts and not strip_only:
+        # The belt step must never cost the coordinate pictures: try again with coordinates only.
+        ok, info = attempt(False)
+        if ok:
+            print("знімки: посадки цього разу пропущено, координати на місці", file=sys.stderr)
+            return info
+        print(f"знімки НЕ синхронізовано і без посадок: {info}", file=sys.stderr)
     if strip_only or not has_ours(doc):
         return None                             # nothing of ours in it: nothing can be stale
     # Our old pictures may no longer match the text: better none than wrong ones.
-    ok, info2 = run_sync(doc, out, True)
+    ok, info2 = run_sync(doc, out, True, False)
     if ok and words(out) == words(doc):
         print("знімки: старі прибрано, звіт піде БЕЗ знімків (краще жодного, ніж невірний)",
               file=sys.stderr)

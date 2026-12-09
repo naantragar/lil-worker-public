@@ -35,6 +35,15 @@ RE_NET = re.compile(r"^\s*(УКХ|КХ)\b", re.I)
 # Speech lines: -, –, —, ---, and the numbered forms "1 —", "2 -"
 RE_SPEECH = re.compile(r"^\s*(?:\d{1,2}\s*)?[-–—]{1,3}\s")
 RE_LABEL = re.compile(r"^\s*(Коментар|Мітки перехопл\w*|Коментарій)\s*[:\-–—]?\s*(.*)$", re.I)
+# A line that is NOTHING but an MGRS reference: Patagonia's direction-finding fix of the
+# transmission, put under the dialogue (03.12.2026). It is not speech and must never be glued to the
+# last speech line as a «continuation» - that is how «ЗВЕЗДА передав координати» was invented.
+RE_MGRS_LINE = re.compile(r"^\s*(\d{2}[C-HJ-NP-X])\s?([A-Z]{2})\s?(\d{4,5})\s?(\d{4,5})\s*$")
+
+
+def _mgrs(ln: str) -> str | None:
+    m = RE_MGRS_LINE.match(ln)
+    return f"{m.group(1)} {m.group(2)} {m.group(3)} {m.group(4)}" if m else None
 
 
 def _clean(text: str) -> list[str]:
@@ -62,7 +71,7 @@ def _parse_one(lines: list[str]) -> dict:
     """One intercept: anchor at index 0."""
     ts_m = RE_TS.match(lines[0])
     rec = {"date": ts_m.group(1), "time": ts_m.group(2), "freq": None, "network": None,
-           "stations": [], "speech": [], "comment_below": None}
+           "stations": [], "speech": [], "comment_below": None, "df": []}
     i = 1
     while i < len(lines) and not lines[i].strip():
         i += 1
@@ -78,10 +87,16 @@ def _parse_one(lines: list[str]) -> dict:
     while i < len(lines) and lines[i].strip() and not RE_SPEECH.match(lines[i]):
         if RE_LABEL.match(lines[i]):
             break
-        rec["stations"].append(lines[i].strip())
+        if _mgrs(lines[i]):
+            rec["df"].append(_mgrs(lines[i]))
+        else:
+            rec["stations"].append(lines[i].strip())
         i += 1
     tail = []
     for ln in lines[i:]:
+        if _mgrs(ln):
+            rec["df"].append(_mgrs(ln))
+            continue
         m = RE_LABEL.match(ln)
         if m:
             rec["comment_below"] = (rec["comment_below"] + " " if rec["comment_below"] else "") + m.group(2).strip()
@@ -192,7 +207,21 @@ SELF_TEST = [
 НВ
 
 — Принял, сейчас мы птичку поднимем.""", 2),
+    # 03.12.2026: the DF fix under the dialogue used to be glued onto the last speech line
+    ("df fix below", """03.12.2026, 14:02:07
+146.7150
+УКХ р/м 3 мсб 70 мсп 42 мсд 58 А (ВЕРБОВЕ, ОРІХІВ)
+НВ
+ДЕРСКИЙ, ЗВЕЗДА, АРАМИЗ
+
+— Дерский, Дерский, я Звезда.
+— Дерский, Дерский, Звезда прием.
+
+36T YT 20869 51634
+Коментар: йм. уточнення обстановки""", 1),
 ]
+# shape name -> the DF fixes it must yield, and no speech line may contain them
+SELF_TEST_DF = {"df fix below": ["36T YT 20869 51634"]}
 
 
 def self_test() -> int:
@@ -200,6 +229,9 @@ def self_test() -> int:
     for name, text, expect in SELF_TEST:
         got = parse_message(text)
         ok = len(got) == expect and all(r["freq"] and r["network"] and r["speech"] for r in got)
+        if name in SELF_TEST_DF:
+            ok = ok and got[0]["df"] == SELF_TEST_DF[name] \
+                and not any(RE_MGRS_LINE.search(s) or "20869" in s for s in got[0]["speech"])
         cmt = got[0].get("comment_above") or got[0].get("comment_below") or "—"
         print(f"{'OK  ' if ok else 'FAIL'} {name:18} перехватів={len(got)} "
               f"частота={got[0]['freq'] if got else '?'} реплік={len(got[0]['speech']) if got else 0} "

@@ -28,7 +28,6 @@ import argparse
 import json
 import re
 import sqlite3
-import subprocess
 import sys
 from collections import Counter
 from datetime import datetime
@@ -185,7 +184,9 @@ def main() -> None:
 
     w("\n=== КООРДИНАТИ MGRS")
     for r in recs:
-        blob = " | ".join(r.get("stations", [])) + " || " + " ".join(r.get("speech", []))
+        # + Patagonia's bare DF fixes, which the parser keeps apart from speech since 04.12.2026
+        blob = " | ".join(r.get("stations", [])) + " || " + " ".join(r.get("speech", [])) \
+            + " || " + " ".join(r.get("df") or [])
         for m in GRID.finditer(blob):
             w(f"  [{r['_dt']:%d.%m %H:%M}] msg {r['msg_id']}  {m.group(0)}   "
               f"станції: {r.get('stations')}")

@@ -326,6 +326,11 @@ def main() -> None:
         argv += ["--no-followup"]
     elif (followup := str(raw_followup or "").strip()):
         argv += ["--followup", followup]
+    # `"quiet": true` = report only a failure; a clean finish is silent (after_footer.sh, owner
+    # 09.12.2026 — the РЕР message must stay the last thing of the report cycle).
+    quiet = (entry or {}).get("quiet") is True
+    if quiet:
+        argv += ["--quiet-on-success"]
     try:
         res = subprocess.run(
             argv, cwd=str(REPO), capture_output=True, text=True, timeout=LAUNCH_TIMEOUT_S)
@@ -346,13 +351,17 @@ def main() -> None:
         )
 
     job_id = out.splitlines()[-1].strip() if out else "(id not reported)"
-    _log(f"converted Bash → durable job {job_id} ({why}) cmd={command[:200]}")
+    _log(f"converted Bash → durable job {job_id} ({why}){' [quiet]' if quiet else ''} cmd={command[:200]}")
+    report = ("доложит результат, когда закончит" if not quiet else
+              "ТИХАЯ: при успехе не пришлёт ничего, доложит только если упадёт")
+    tell = ("отчёт придёт сам" if not quiet else
+            "она тихая - сообщение придёт только при сбое")
     _block(
         f"Команда запущена как durable-джоба `{job_id}` вместо этого вызова — причина: {why}.\n\n"
-        f"Она работает отдельно от этого хода, в своём systemd-scope, переживёт конец сессии и сама "
-        f"доложит результат, когда закончит.\n\n"
+        f"Она работает отдельно от этого хода, в своём systemd-scope, переживёт конец сессии и "
+        f"{report}.\n\n"
         f"НЕ запускай её повторно и НЕ жди её. Заверши ответ, сказав пользователю, что задача идёт "
-        f"как джоба `{job_id}` и отчёт придёт сам. Проверить ход: "
+        f"как джоба `{job_id}` и {tell}. Проверить ход: "
         f"`python3 {JOB_CTL} list`.\n"
         f"Если её вывод нужен ПРЯМО в этом ходе — или это ложное срабатывание (команда просто "
         f"упоминает путь) — перезапусти её, начав строку с `KREVETKA_INLINE_BASH=1 `."

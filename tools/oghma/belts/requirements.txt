@@ -1,0 +1,10 @@
+numpy
+scipy
+pillow
+pmtiles
+mapbox-vector-tile
+pyproj
+shapely
+opencv-python-headless
+scikit-image
+rasterio

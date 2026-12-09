@@ -261,6 +261,10 @@ def cmd_launch(args: argparse.Namespace) -> None:
         # --no-followup: the wake report says everything; the generic fallback would only repeat it.
         "followup": "" if getattr(args, "no_followup", False)
                     else ((args.followup or "").strip() or _default_followup()),
+        # quiet_on_success → the poller marks a `done` job delivered and sends nothing; only a
+        # `failed` one (non-zero exit, or reaped) is reported. Read by krevetka.py
+        # `_notify_finished_jobs`. Only for scripts that exit non-zero on ANY failed part.
+        "quiet_on_success": bool(getattr(args, "quiet_on_success", False)),
     }
     # spec.json + status MUST exist before the runner starts — run_job.sh reads the command out of
     # spec.json as its first action.
@@ -388,6 +392,9 @@ def main() -> None:
                                       "job's report has landed (as if he had typed it)")
     p.add_argument("--no-followup", action="store_true",
                    help="no follow-up turn at all, not even the generic fallback")
+    p.add_argument("--quiet-on-success", action="store_true",
+                   help="report nothing (no wake, no follow-up) when the job ends `done`; "
+                        "a failed/reaped job still reports as usual")
     p.add_argument("--wake", action="store_true",
                    help="on completion, wake an isolated claude turn to REPORT the result (v1)")
     p.set_defaults(func=cmd_launch)

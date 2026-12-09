@@ -27,6 +27,8 @@ Profiles:
                        krevetka's secrets.
   game-dev           — baseline + writes confined to the match3 trees, full systemctl over its own
                        match3* units (and their unit files), cannot read krevetka's secrets.
+  notebook           — baseline + writes confined to the owner's notebook folder, no services,
+                       cron, docker or packages, cannot read krevetka's secrets.
 
 Fail-closed: if a cap file exists but can't be parsed, every mutating tool is blocked.
 
@@ -355,6 +357,56 @@ def game_check_read(path):
 
 
 # ---------------------------------------------------------------------------
+# profile: notebook
+# ---------------------------------------------------------------------------
+# The owner's personal notebook door (Second Mind, 08.12.2026). It files his notes, people, ideas
+# and reminders as Markdown in ONE folder and needs nothing else on the box: no services, no cron,
+# no other project, no krevetka secrets. Reminders are added through `sm-remind` (a symlink in
+# /usr/local/bin, so the command line never names krevetka's repo); the cron job that SENDS them
+# runs as root outside this hook. The baseline systemctl ban stays in force (notebook is not in the
+# exemption tuple in main()).
+NOTEBOOK_ROOT = "~/second_mind"
+# Claude Code's own per-project memory dir for this cwd: refusing it would only make the CLI's
+# memory writes fail noisily; it holds nothing of anyone else's.
+NOTEBOOK_WRITE_ROOTS = [NOTEBOOK_ROOT, "/tmp", "/root/.claude/projects/-home-takopi-b-second-mind"]
+NOTEBOOK_DENY_BASH = GAME_DENY_BASH + [
+    (r"\bdocker\b", "docker is not part of the notebook"),
+    (r"\bapt(-get)?\b|\bdpkg\b|\bpip3?\s+install\b|\bnpm\s+(i|install)\b",
+     "installing packages is not part of the notebook"),
+    (r"\bgit\b[^\n]*\b(push|remote)\b", "the notebook never leaves this server"),
+]
+
+
+def notebook_check_bash(cmd, norm):
+    for pattern, reason in NOTEBOOK_DENY_BASH:
+        if re.search(pattern, norm):
+            _deny(reason, "notebook")
+    if SECRET_RE.search(norm):
+        _deny("that path holds krevetka's own secrets (bot token / API keys / ssh)", "notebook")
+    if re.search(r"\b(kill|pkill|killall)\b", norm):
+        for pid in _protected_pids():
+            if re.search(rf"(^|\s){re.escape(pid)}(\s|$)", norm):
+                _deny(f"PID {pid} is a krevetka bot process — its lifecycle is main-only",
+                      "notebook")
+    if WRITE_RE.search(norm) and UPSTREAM_SENSITIVE_WRITE_RE.search(norm):
+        _deny("writing to system paths (/etc, /usr, /boot, /lib, cron) is not allowed", "notebook")
+
+
+def notebook_check_write(path):
+    if not path:
+        return
+    ap = _abs(path)
+    if _is_own(ap) or any(_under(ap, root) for root in NOTEBOOK_WRITE_ROOTS):
+        return
+    _deny(f"writes are confined to the notebook folder {NOTEBOOK_ROOT}; refused: {ap}", "notebook")
+
+
+def notebook_check_read(path):
+    if path and SECRET_RE.search(_abs(path)):
+        _deny("that file holds krevetka's own secrets", "notebook")
+
+
+# ---------------------------------------------------------------------------
 # profile: trusted-full
 # ---------------------------------------------------------------------------
 # "Everything the main instance can do, EXCEPT touching krevetka itself."
@@ -427,6 +479,8 @@ def main():
             upstream_check_read(ti.get("file_path") or ti.get("notebook_path") or ti.get("path"))
         elif cap == "game-dev":
             game_check_read(ti.get("file_path") or ti.get("notebook_path") or ti.get("path"))
+        elif cap == "notebook":
+            notebook_check_read(ti.get("file_path") or ti.get("notebook_path") or ti.get("path"))
         sys.exit(0)
 
     if tool in EDIT_TOOLS:
@@ -436,6 +490,9 @@ def main():
             sys.exit(0)
         if cap == "game-dev":
             game_check_write(path)       # match3 trees + its own unit files
+            sys.exit(0)
+        if cap == "notebook":
+            notebook_check_write(path)   # the notebook folder only
             sys.exit(0)
         if _under_protected(path):
             _deny(f"refused {tool} on krevetka's protected path: {path}")
@@ -465,6 +522,8 @@ def main():
             trusted_check_bash(cmd, norm)
         elif cap == "game-dev":
             game_check_bash(cmd, norm)
+        elif cap == "notebook":
+            notebook_check_bash(cmd, norm)
         sys.exit(0)
 
     sys.exit(0)

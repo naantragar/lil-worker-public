@@ -29,6 +29,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import math
 import sys
 import time
 from collections import defaultdict
@@ -90,6 +91,9 @@ REPORT_STAMP = "15:00"
 # A day built before the 03.12.2026 switch keeps the parameters it was built with, so that a
 # --render-only of it (or coord_watch / report_pow over it) reproduces THAT document instead of
 # silently restamping it «на 15:00» over a different window.
+# Patagonia DF fixes as their own lines, «пеленг радіообміну - <MGRS>» (owner, 03.12.2026).
+# False = rollback to the old behaviour (no such lines; the parser fix stays either way).
+DF_LINES = True
 SWITCH_DAY = "2026-12-03"
 LEGACY_PARAMS = ("14:30", "14:30", 60)
 
@@ -382,6 +386,195 @@ def ref_of(rec: dict) -> str:
             f"{rec.get('freq') or '-'}").strip()
 
 
+STATION_MGRS_RE = re.compile(r"^(.*?)\(\s*MGRS:\s*(\d{2}[C-HJ-NP-X])\s?([A-Z]{2})\s?(\d{4,5})\s?(\d{4,5})\s*\)")
+STATION_MGRS_COMPACT_RE = re.compile(r"^(.*?)\(\s*MGRS:\s*(\d{2}[C-HJ-NP-X])([A-Z]{2})(\d{8}|\d{10})\s*\)")
+
+
+def df_events(units: list[dict], dt_from: str) -> list[dict]:
+    """One line per Patagonia direction-finding fix: «пеленг радіообміну - <MGRS>». Owner, 03.12.2026.
+
+    Patagonia marks where a transmission came from in two ways: a bare MGRS line under the dialogue
+    (parsed into `rec["df"]` by intercept_parse - before that it was glued onto the last speech line
+    and the report invented «ЗВЕЗДА передав координати»), and `СЕГА (MGRS: 37TBN8125776002)` next to
+    a callsign in the station header. Both are an analyst's FIX, never something said on air, so the
+    line is written HERE by code and the model never sees it: it would start guessing who told whom.
+    The bare line does not say which of the speakers it belongs to, hence the neutral wording; a
+    header fix names its station. Typical scatter of one callsign's fixes over days is 0.6-2.6 km
+    (measured 03.12.2026), so this is an area, not a dugout. One line per fix, a map picture under
+    each (mapshot picks up any MGRS line). Unsigned nets are dropped later with every other line.
+    Only intercepts inside the window proper - the lead-in belongs to yesterday's report.
+    """
+    lo = datetime.strptime(dt_from, "%Y-%m-%d %H:%M")
+    out, seen = [], set()
+    for u in units:
+        for r in u.get("items") or []:
+            if r.get("_dt") and r["_dt"] < lo:
+                continue
+            fixes = [(None, m) for m in (r.get("df") or [])]
+            for st in r.get("stations") or []:
+                for part in re.split(r",\s*(?=[^,()]*\()", st):
+                    m = STATION_MGRS_RE.match(part.strip())
+                    if m:
+                        fixes.append((m.group(1).strip(), f"{m.group(2)} {m.group(3)} {m.group(4)} {m.group(5)}"))
+                        continue
+                    m = STATION_MGRS_COMPACT_RE.match(part.strip())
+                    if m:
+                        d = m.group(4); h = len(d) // 2
+                        fixes.append((m.group(1).strip(), f"{m.group(2)} {m.group(3)} {d[:h]} {d[h:]}"))
+            ref = ref_of(r)
+            calls = participants(r)
+            for who, mg in fixes:
+                if (ref, mg) in seen:
+                    continue
+                seen.add((ref, mg))
+                who = None if not who or who.upper() == "НВ" else who
+                out.append({"time": f"{r.get('date')}, {str(r.get('time') or '')[:5]}",
+                            "src": [], "who": who or "", "confidence": 1.0, "_net": u["net"],
+                            "_src_ref": [ref], "_df": True, "_mgrs": mg,
+                            "_calls": ([who] if who else []) + [c for c in calls if c != who]})
+    return out
+
+
+def participants(r: dict) -> list[str]:
+    """Callsigns named in an intercept's station header, in order, without «НВ» and MGRS tails."""
+    out = []
+    for st in r.get("stations") or []:
+        st = re.sub(r"\(\s*MGRS:[^)]*\)", "", st)
+        for c in re.split(r"[,/;]", st):
+            c = re.sub(r"\s+", " ", c).strip().strip(".").upper()
+            if c and c != "НВ" and c not in out and re.match(r"^[А-ЯЁІЇЄ]", c):
+                out.append(c)
+    return out
+
+
+DF_MERGE_KM = 2.0      # fixes of one net closer than this AND sharing a callsign become one line
+DF_NAMED_ONLY = True   # a fix is printed only if a callsign of its exchange appears in that net's lines
+
+
+def finish_df(dfs: list[dict], events: list[dict] | None) -> list[dict]:
+    """Cut the day's DF fixes down to what is worth a line, then word them. Owner, 04.12.2026.
+
+    25-30 fixes a day, one line and one picture each, was too many. In order:
+      1. no callsign in the exchange (all «НВ») - not printed: a point with nobody behind it;
+      2. far from the rest of its net (drop_far_fixes) - not printed;
+      3. DF_NAMED_ONLY: none of the exchange's callsigns appears in a model line of the SAME net that
+         day - not printed. We report on the people the report is already about;
+      4. fixes of one net within DF_MERGE_KM of each other and sharing a callsign - ONE line, every
+         time listed, the point nearest the group's middle shown.
+    Wording: «пеленг радіообміну ДЕРСКИЙ / ЗВЕЗДА / АРАМИЗ - <MGRS>»; when Patagonia tied the fix to
+    one station it goes first and is named: «… (засічка - СЕГА)».
+    """
+    named = [d for d in dfs if d["_calls"]]
+    for d in dfs:
+        if not d["_calls"]:
+            print(f"пеленг без позивних не друкується: {d['time']} {d['_mgrs']}", file=sys.stderr)
+    kept = drop_far_fixes(named)
+    if DF_NAMED_ONLY and events is not None:
+        said: dict[str, str] = defaultdict(str)
+        for e in events:
+            if not e.get("_df"):
+                said[e.get("_net") or ""] += " " + str(e.get("text") or "").upper()
+        def _named(d):
+            txt = said.get(d["_net"], "")
+            return any(re.search(rf"(?<![А-ЯЁІЇЄ]){re.escape(c)}(?![А-ЯЁІЇЄ])", txt) for c in d["_calls"])
+        for d in kept:
+            if not _named(d):
+                print(f"пеленг не друкується - позивних нема в рядках мережі: {d['time']} "
+                      f"{'/'.join(d['_calls'])} {d['_mgrs']}", file=sys.stderr)
+        kept = [d for d in kept if _named(d)]
+    # 4. merge near fixes of one net that share a callsign (points were placed by drop_far_fixes)
+    groups: list[list[dict]] = []
+    def _when(x):           # «DD.MM.YYYY, HH:MM» does not sort across a month boundary as text
+        return datetime.strptime(x["time"], "%d.%m.%Y, %H:%M")
+    for d in sorted(kept, key=lambda x: (x["_net"], _when(x))):
+        ll = d.get("_ll")
+        home = None
+        for g in groups:
+            if g[0]["_net"] != d["_net"] or not set(g[0]["_calls_all"]) & set(d["_calls"]):
+                continue
+            gl = g[0]["_ll"]
+            if ll and gl and 111.0 * math.hypot(ll[0] - gl[0], (ll[1] - gl[1]) * math.cos(math.radians(gl[0]))) <= DF_MERGE_KM:
+                home = g
+                break
+        if home:
+            home.append(d)
+            home[0]["_calls_all"] += [c for c in d["_calls"] if c not in home[0]["_calls_all"]]
+        else:
+            d["_calls_all"] = list(d["_calls"])
+            groups.append([d])
+    out = []
+    for g in groups:
+        head = g[0]
+        if len(g) > 2 and all(x.get("_ll") for x in g):     # the member nearest the group's middle
+            mla = sum(x["_ll"][0] for x in g) / len(g); mlo = sum(x["_ll"][1] for x in g) / len(g)
+            head = min(g, key=lambda x: (x["_ll"][0] - mla) ** 2 + (x["_ll"][1] - mlo) ** 2)
+        calls = g[0]["_calls_all"]
+        tied = head.get("who")
+        text = f"пеленг радіообміну {' / '.join(calls)} - {head['_mgrs']}"
+        if tied:
+            text += f" (засічка - {tied})"
+        if len(g) > 1:
+            days = {x["time"][:10] for x in g}
+            fmt = (lambda x: x["time"][-5:]) if len(days) == 1 else (lambda x: f"{x['time'][:5]} {x['time'][-5:]}")
+            text += f"; засічок {len(g)}: " + ", ".join(fmt(x) for x in g)
+        # the line is stamped with the time of the fix whose point it shows, so time, point and
+        # «засічка - X» always belong to one and the same fix
+        e = {k: v for k, v in head.items() if k != "_ll"}
+        e.update({"text": text, "_mgrs": head["_mgrs"], "who": tied or "",
+                  "_src_ref": [head["_src_ref"][0]] + [r for x in g for r in x["_src_ref"]
+                                                        if r != head["_src_ref"][0]]})
+        for k in ("_calls", "_calls_all"):
+            e.pop(k, None)
+        out.append(e)
+    return out
+
+
+DF_OUTLIER_KM = 15.0   # a fix this far from the middle of its net's fixes that day is not printed
+DF_OUTLIER_MIN = 3     # ... judged only when the net has at least this many fixes that day
+
+
+def drop_far_fixes(dfs: list[dict]) -> list[dict]:
+    """Keep a DF fix out of the report when it lies far from every other fix of the same net.
+
+    Measured 03.12.2026: САПСАН (38 омсбр, Новоселівка-Мирне) had two fixes 2.7 km apart and a third
+    47 km away; РЕМ - 87 km. A handheld net does not span that; it is a slip in the fix (zone/square
+    letters). Printed under the net's block with a map picture, such a point would be read as fact.
+    Judged against the net's own median point, and only when it has DF_OUTLIER_MIN fixes or more -
+    with fewer there is nothing to judge by, and they are kept. Dropped fixes are printed to stderr.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "upstream"))
+    try:
+        import geo                                        # noqa: E402 - tools/upstream/geo.py
+    except Exception:                                     # noqa: BLE001
+        return dfs
+    by_net: dict[str, list[tuple[dict, tuple]]] = defaultdict(list)
+    drop = set()
+    for e in dfs:
+        try:
+            ll = geo.mgrs_to_ll(e["_mgrs"])
+        except Exception:                                 # noqa: BLE001 - e.g. a band letter I/O
+            ll = None
+        if not ll:                  # a fix nobody can place (37T YT ... exists in the corpus) is not printed
+            drop.add(id(e))
+            print(f"пеленг не друкується - координати не розбираються: {e['time']} {e['_mgrs']}",
+                  file=sys.stderr)
+            continue
+        e["_ll"] = ll
+        by_net[e["_net"]].append((e, ll))
+    for net, items in by_net.items():
+        if len(items) < DF_OUTLIER_MIN:
+            continue
+        mlat = sorted(p[0] for _, p in items)[len(items) // 2]
+        mlon = sorted(p[1] for _, p in items)[len(items) // 2]
+        for e, (la, lo) in items:
+            d = 111.0 * math.hypot(la - mlat, (lo - mlon) * math.cos(math.radians(mlat)))
+            if d > DF_OUTLIER_KM:
+                drop.add(id(e))
+                print(f"пеленг не друкується - {d:.0f} км від решти засічок мережі: "
+                      f"{e['time']} {'/'.join(e.get('_calls') or [])} {e['_mgrs']} [{netlabel(net)}]", file=sys.stderr)
+    return [e for e in dfs if id(e) not in drop]
+
+
 def refs_for(u: dict, src) -> list[str]:
     """Chunk-local indices → stable refs, in order, without repeats. Out-of-range indices (the model
     occasionally invents one) are dropped rather than guessed at."""
@@ -402,6 +595,10 @@ def render_unit(u: dict) -> str:
     lines = [f"### МЕРЕЖА — {head}", f"частоти: {', '.join(freqs)}"]
     for n, r in enumerate(u["items"]):
         who = " / ".join(r["stations"]) if r["stations"] else "НВ"
+        if DF_LINES:
+            # the station fixes become their own code-written lines (df_events); shown to the model
+            # they only invite a second, guessed «X передав координати» line about the same thing
+            who = re.sub(r"\s*\(\s*MGRS:[^)]*\)", "", who)
         lines.append(f"[{n}] {r['date']}, {r['time'][:5]} — {who}")
         for tag in ("comment_above", "comment_below"):
             if r.get(tag):
@@ -581,7 +778,8 @@ def merge_by_source(events: list[dict]) -> tuple[list[dict], list[tuple[dict, di
     merged: list[tuple[dict, dict]] = []
     for e in events:
         refs = set(e.get("_src_ref") or [])
-        if not refs:
+        # a DF fix line (df_events) is never a seam duplicate of anything, nor anything of it
+        if not refs or e.get("_df"):
             kept.append(e)
             continue
         def _who(x) -> str:
@@ -592,7 +790,7 @@ def merge_by_source(events: list[dict]) -> tuple[list[dict], list[tuple[dict, di
 
         hit = None
         for o in kept:
-            if (o.get("_net") or "") != (e.get("_net") or ""):
+            if o.get("_df") or (o.get("_net") or "") != (e.get("_net") or ""):
                 continue
             if not (refs & set(o.get("_src_ref") or [])):
                 continue
@@ -815,6 +1013,7 @@ def build_sources_file(recs: list[dict], events: list[dict]) -> tuple[str, int]:
                 "stations": r.get("stations") or [],
                 "marks": [r[t] for t in ("comment_above", "comment_below") if r.get(t)],
                 "speech": r.get("speech") or [],
+                "df": r.get("df") or [],
                 "msg_id": r.get("msg_id"),
             }
     return json.dumps(out, ensure_ascii=False, indent=2), len(out)
@@ -3060,6 +3259,16 @@ def main() -> None:
         print(f"зведення маршів: -{sum(len(p) - 1 for p, _ in marches)} → {len(events)} подій",
               file=sys.stderr)
 
+    # Patagonia's DF fixes - written by code, never by the model (see df_events). Added after every
+    # merge step so a fix can never be folded into a model line about the same intercept.
+    if DF_LINES:
+        try:                    # an optional extra: a failure here must never cost the model's work
+            dfs = finish_df(df_events(units, a.dt_from), events)
+            events += dfs
+            print(f"пеленги радіообміну: +{len(dfs)} рядків", file=sys.stderr)
+        except Exception as exc:                          # noqa: BLE001
+            print(f"!!! пеленги радіообміну пропущено - помилка: {exc!r}", file=sys.stderr)
+
     finish(a, recs, units, events, freqs_of, spent)
 
 
@@ -3074,6 +3283,8 @@ def finish(a, recs: list[dict], units: list[dict], events: list[dict],
     # Deliberately HERE and not next to the model call: this is the one path both a full run and
     # --render-only go through, so an already-shipped report can be cleaned without spending
     # another 40 minutes of model time.
+    if not DF_LINES:            # the rollback switch must also hold for a --render-only rebuild
+        events = [e for e in events if not e.get("_df")]
     events, dups, empty = drop_exact_duplicates(events)
     for e in dups:
         print(f"дубль прибрано: {e.get('time')} {str(e.get('text'))[:70]}", file=sys.stderr)

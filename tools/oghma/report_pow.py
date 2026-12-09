@@ -283,7 +283,7 @@ def main() -> int:
     if not ev_path.exists():
         print(f"no report for {tag} yet ({ev_path.name}) - step 4 runs after run.py --day", file=sys.stderr)
         return 2
-    events = [e for e in json.loads(ev_path.read_text(encoding="utf-8")) if not e.get("_carryover_dropped")]
+    events = [e for e in json.loads(ev_path.read_text(encoding="utf-8")) if not e.get("_carryover_dropped") and not e.get("_df")]
     recs = load_intercepts(lo, hi)
     th = threads(recs, events)
 

@@ -12,7 +12,6 @@ that grid, so a frame across a tile edge or the 36/37 zone seam is still whole.
 import argparse
 import os
 import json
-import math
 import sys
 from pathlib import Path
 
@@ -27,7 +26,10 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "upstream"))
 import geo  # noqa: E402
 
-SAT_DIR = Path(os.environ.get("MAPSHOT_SAT_DIR", "/var/lib/upstream-sat/s2-aug"))
+# May 22.05.2026 is the base since 04.12.2026 (owner: green season, one day, no cloud on any report
+# point, 0 m shift vs August). The August/October sets were deleted to save disk; fetch_s2.sh can
+# download August again if ever needed (then MAPSHOT_SAT_DIR=/var/lib/upstream-sat/s2-aug).
+SAT_DIR = Path(os.environ.get("MAPSHOT_SAT_DIR", "/var/lib/upstream-sat/s2-may"))
 PLACES = ROOT / "knowledge/upstream/geo/src/osm_places.json"
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_B = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -63,7 +65,20 @@ def cut(lat: float, lon: float, km: float, w: int, h: int):
     hw, hh = w * res / 2, h * res / 2
     out = np.zeros((3, h, w), dtype=np.uint8)
     dates = set()
-    for tif in sorted(SAT_DIR.glob("*.tif")):
+    # The scene that holds the POINT itself goes first and fills the frame wherever it has data; the
+    # others only fill what it lacks. The May set is two passes of one day, and alphabetical order let
+    # a neighbouring pass win a corner of the frame - a visible tone step (seen 04.12.2026 at КАПЛЯ).
+    def holds_centre(tif):
+        try:
+            with rasterio.open(tif) as src:
+                (cx,), (cy,) = warp_xy(crs, src.crs, [x], [y])
+                b = src.bounds
+                return b.left < cx < b.right and b.bottom < cy < b.top and next(src.sample([(cx, cy)])).sum() > 0
+        except Exception:                               # noqa: BLE001 - ordering only, never fatal
+            return False
+    tifs = sorted(SAT_DIR.glob("*.tif"))
+    tifs = [t for t in tifs if holds_centre(t)] + [t for t in tifs if not holds_centre(t)]
+    for tif in tifs:
         with rasterio.open(tif) as src:
             b = transform_bounds(crs, src.crs, x - hw, y - hh, x + hw, y + hh)
             sb = src.bounds
@@ -74,8 +89,22 @@ def cut(lat: float, lon: float, km: float, w: int, h: int):
                 reproject(rasterio.band(src, i + 1), tmp[i], src_transform=src.transform,
                           src_crs=src.crs, dst_transform=tf, dst_crs=crs,
                           resampling=Resampling.cubic, src_nodata=0, dst_nodata=0)
-            fill = (out.sum(axis=0) == 0) & (tmp.sum(axis=0) > 0)
+            have, got = out.sum(axis=0) > 0, tmp.sum(axis=0) > 0
+            fill = ~have & got
             if fill.any():
+                both = have & got
+                if both.sum() >= 2000:
+                    # Tone only, never geometry: where the two passes overlap, fit this scene's
+                    # per-channel mean/spread to the scene already in the frame, then use it for the
+                    # gap. The May set is two passes 20 min apart on 22.05; without this the swath
+                    # edge shows as a lighter wedge (04.12.2026). Gain clamped so a bad overlap
+                    # cannot repaint the ground.
+                    t = tmp.astype(np.float32)
+                    for i in range(3):
+                        o, s = out[i][both].astype(np.float32), t[i][both]
+                        g = float(np.clip(o.std() / max(s.std(), 1e-3), 0.7, 1.4))
+                        t[i] = (t[i] - s.mean()) * g + o.mean()
+                    tmp = np.clip(t, 1, 255).astype(np.uint8)
                 dates.add(scene_date(tif))
                 out[:, fill] = tmp[:, fill]
     return out, crs, tf, dates
@@ -99,9 +128,72 @@ def stretch(rgb: np.ndarray) -> np.ndarray:
     if sat != 1:
         lum = (0.299 * a[0] + 0.587 * a[1] + 0.114 * a[2])[None]
         a = np.clip(lum + (a - lum) * sat, 0, 1)
+    a = warm_damp(a)
+    a = green_damp(a)
     a = (a * 255).astype(np.uint8)
     a[:, ~valid] = 0
     return a
+
+
+# Owner's pick 04.12.2026 (variant 4 of the comparison sheet): the warm hues - red, orange, yellow
+# (330-60 deg, fading out by 85) - lose 35% of saturation and are nudged 12 deg toward olive; greens
+# are untouched. Dry August fields were glaring yellow. 0 / 0 = rollback to the old look.
+WARM_SAT_CUT = float(os.environ.get("MAPSHOT_WARM_SAT_CUT", "0.35"))
+WARM_HUE_PUSH = float(os.environ.get("MAPSHOT_WARM_HUE_PUSH", "12"))
+# 04.12.2026, owner: «гипержёлтое» came back on bright scenes - the cut is relative, so a field that
+# starts saturated or clipped stays loud. Two caps make it stable whatever the scene: warm saturation
+# never above WARM_SAT_MAX, and warm highlights above WARM_KNEE are compressed (soft knee, x0.5).
+WARM_SAT_MAX = float(os.environ.get("MAPSHOT_WARM_SAT_MAX", "0.32"))
+WARM_KNEE = float(os.environ.get("MAPSHOT_WARM_KNEE", "0.72"))
+
+
+# Owner's pick 04.12.2026, level 3 of the green ladder on the May set: green hues (85-170 deg, fading
+# in from 70 and out by 190) lose 50% of saturation and are lifted 3% toward white. Spring green was
+# acid; this keeps fields, belts and rivers readable. 0 / 0 = rollback.
+GREEN_SAT_CUT = float(os.environ.get("MAPSHOT_GREEN_SAT_CUT", "0.50"))
+GREEN_LIFT = float(os.environ.get("MAPSHOT_GREEN_LIFT", "0.03"))
+
+
+def green_damp(a: np.ndarray) -> np.ndarray:
+    """a: float RGB 3*h*w in 0..1 -> green hues damped (see GREEN_*); other pixels returned exactly."""
+    if not GREEN_SAT_CUT and not GREEN_LIFT:
+        return a
+    r, g, b = a
+    mx, mn = a.max(0), a.min(0)
+    d = mx - mn + 1e-6
+    h = np.where(mx == r, ((g - b) / d) % 6, np.where(mx == g, (b - r) / d + 2, (r - g) / d + 4)) * 60
+    w = np.clip(np.minimum((h - 70) / 15, (190 - h) / 20), 0, 1)
+    lum = (0.299 * r + 0.587 * g + 0.114 * b)[None]
+    out = lum + (a - lum) * (1 - GREEN_SAT_CUT * w)
+    out = out + (1 - out) * GREEN_LIFT * w
+    return np.where(w > 0, np.clip(out, 0, 1), a)
+
+
+def warm_damp(a: np.ndarray) -> np.ndarray:
+    """a: float RGB 3*h*w in 0..1 -> the same with the warm hues damped (see WARM_*)."""
+    if not WARM_SAT_CUT and not WARM_HUE_PUSH:
+        return a
+    r, g, b = a
+    mx, mn = a.max(0), a.min(0)
+    d = mx - mn + 1e-6
+    h = np.where(mx == r, ((g - b) / d) % 6, np.where(mx == g, (b - r) / d + 2, (r - g) / d + 4)) * 60
+    s = np.where(mx > 0, (mx - mn) / (mx + 1e-6), 0)
+    w = np.where(h <= 60, 1.0, np.where(h < 85, (85 - h) / 25, 0.0))
+    w = np.where(h >= 330, 1.0, np.where(h > 300, (h - 300) / 30, w))
+    s = s * (1 - WARM_SAT_CUT * w)
+    s = np.where(w > 0, s - np.clip(s - WARM_SAT_MAX, 0, None) * w, s)
+    mx = np.where((w > 0) & (mx > WARM_KNEE), mx - (mx - WARM_KNEE) * 0.5 * w, mx)
+    h = np.where(w > 0, (h + WARM_HUE_PUSH * w) % 360, h)
+    c = mx * s
+    x = c * (1 - np.abs((h / 60) % 2 - 1))
+    m = mx - c
+    z = np.zeros_like(h)
+    i = (h // 60).astype(int) % 6
+    out = np.stack([np.choose(i, [c, x, z, z, x, c]), np.choose(i, [x, c, c, x, z, z]),
+                    np.choose(i, [z, z, x, c, c, x])]) + m
+    # pixels outside the warm range are returned exactly as they came (the HSV round trip would
+    # otherwise move ~half of the greens by one level after the uint8 floor)
+    return np.where(w > 0, np.clip(out, 0, 1), a)
 
 
 _PLACES = None

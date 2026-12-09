@@ -20,7 +20,6 @@ Stdlib only. Touches nothing in the report pipeline.
 from __future__ import annotations
 
 import argparse
-import collections
 import json
 import os
 import re
@@ -223,6 +222,9 @@ def main() -> int:
     ev_path = Path(a.events) if a.events else OUT / f"ZVIT_{a.day}_events.json"
     src_path = OUT / f"ZVIT_{a.day}_sources.json"
     events = json.loads(ev_path.read_text(encoding="utf-8"))
+    # «пеленг радіообміну» lines are written by code from Patagonia's DF fixes (run.py df_events):
+    # nothing in them was said on air, so there is nothing here to check against the speech
+    events = [e for e in events if not e.get("_df")]
     events = [e for e in events if not e.get("_carryover_dropped")]  # yesterday's repeats, not in the report
     src = json.loads(src_path.read_text(encoding="utf-8"))
 
