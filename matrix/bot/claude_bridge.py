@@ -333,6 +333,10 @@ async def run(prompt: str, session_id: str | None, images: list[str] | None = No
          f"{f', {len(images)} image(s)' if images else ''}")
     stats = {"events": 0, "tools": 0, "last_tool": "", "last_event": time.monotonic(),
              "first_out": None, "workflows": 0}
+    # Text written next to a tool call never reaches the room - only `result` (the LAST text) does.
+    # A full answer followed by one more tool call was lost that way (same bug as the Telegram door,
+    # measured 09.12.2026). Long such blocks are kept and put before a SHORT final answer.
+    undelivered: list[str] = []
 
     def _ingest(raw: bytes) -> None:
         nonlocal text, new_sid
@@ -350,9 +354,12 @@ async def run(prompt: str, session_id: str | None, images: list[str] | None = No
             _log(f"claude: first output after {_since(started)}")
         etype = evt.get("type")
         if etype == "assistant":
-            for block in ((evt.get("message") or {}).get("content") or []):
-                if not isinstance(block, dict):
-                    continue
+            _blocks = [b for b in ((evt.get("message") or {}).get("content") or [])
+                       if isinstance(b, dict)]
+            if any(b.get("type") == "tool_use" for b in _blocks):
+                undelivered.extend(t for t in (str(b.get("text") or "").strip() for b in _blocks
+                                               if b.get("type") == "text") if len(t) > 160)
+            for block in _blocks:
                 if block.get("type") == "tool_use":
                     name = block.get("name") or "?"
                     stats["tools"] += 1
@@ -456,6 +463,11 @@ async def run(prompt: str, session_id: str | None, images: list[str] | None = No
         _log("claude: stderr tail", _clip(err[-300:], 200))
     if proc.returncode != 0 and not text:
         raise RuntimeError(f"claude -p exited {proc.returncode}: {err[-400:]}")
+    if text and undelivered and len(text) < 600:
+        missing = [t for t in dict.fromkeys(undelivered) if t[:120] not in text]
+        if missing:
+            _log(f"claude: prepending {len(missing)} undelivered pre-tool text block(s)")
+            text = "\n\n".join(missing + [text])
     return _room_postprocess(room_id, prompt, text or "(пустой ответ)"), new_sid, bool(text)
 
 

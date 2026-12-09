@@ -114,6 +114,40 @@ RE_TIMEOUT = re.compile(
 RE_INLINE_PREFIX = re.compile(r"\bKREVETKA_INLINE_BASH=1\b")
 
 
+# A foreground call may live up to 600 s since 09.12.2026 (BASH_DEFAULT/MAX_TIMEOUT_MS and
+# CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS in ~/.claude/settings.json; before that the CLI moved any
+# call past 120 s to the background, where it died with the turn - twin lost three answers that way
+# on 03-05.12). A command whose OWN budget is longer than that cannot finish inside the turn, so it
+# is a job from the start (owner's rule: up to 10 min the turn waits, longer = durable job).
+INLINE_BUDGET_S = 600   # strictly MORE than the 600 s the CLI now allows inline
+_UNIT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+RE_TIMEOUT_N = re.compile(
+    r"(?:^|[;&|\n])\s*timeout\s+(?:-k\s+\S+\s+|-{1,2}\S+\s+)*(\d+(?:\.\d+)?)([smhd]?)\s")
+
+
+RE_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\s*(?=\n|$)", re.S)
+RE_QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+
+
+def _code_only(command: str) -> str:
+    """The command with heredoc bodies and quoted strings blanked: text a script merely CONTAINS
+    is not a command. Found on the first day - a test script whose heredoc said `timeout 2h`
+    was itself converted into a job (09.12.2026)."""
+    return RE_QUOTED.sub("''", RE_HEREDOC.sub("<<HEREDOC", command))
+
+
+def _declared_budget(command: str, ti: dict) -> float:
+    """The longest run time the call itself declares: a `timeout N` wrapper or the tool's own
+    `timeout` parameter (ms). 0 when it declares none."""
+    secs = [float(n) * _UNIT[u] for n, u in RE_TIMEOUT_N.findall(_code_only(command))]
+    try:
+        if ti.get("timeout"):
+            secs.append(float(ti["timeout"]) / 1000.0)
+    except (TypeError, ValueError):
+        pass
+    return max(secs, default=0.0)
+
+
 def _strip_timeout(command: str) -> tuple[str, bool]:
     stripped = RE_TIMEOUT.sub(lambda m: m.group(1), command)
     return stripped, stripped != command
@@ -288,14 +322,21 @@ def main() -> None:
         _log(f"not converted, {service.get('why') or 'служба, а не задача'}: {command[:160]}")
         _allow()
 
-    entry = None
-    if ti.get("run_in_background"):
-        why = "запущена в фоне — фоновая задача умирает вместе с ходом"
-    else:
-        entry = _match(command)
-        if not entry:
-            _allow()
+    # The registry is consulted FIRST, whatever else marks the call as long: its entry carries the
+    # followup / quiet / label that keep the report cycle going. Checking the background flag or the
+    # declared budget first left `entry` empty, so `timeout 3600 ... run.py` became a bare job with
+    # no followup and the cycle silently stopped after its first pass (found in review, 09.12.2026).
+    entry = _match(command)
+    budget = _declared_budget(command, ti)
+    if entry:
         why = entry.get("why") or "известная долгая команда"
+    elif ti.get("run_in_background"):
+        why = "запущена в фоне — фоновая задача умирает вместе с ходом"
+    elif budget > INLINE_BUDGET_S:
+        why = (f"рассчитана на {int(budget)} с, а внутри хода команда живёт максимум ~10 мин — "
+               "дольше она оборвётся вместе с ходом")
+    else:
+        _allow()
 
     # Install-incomplete is not a policy decision: with no durable machinery there is nothing to
     # offer in exchange, so blocking would just take the shell away.

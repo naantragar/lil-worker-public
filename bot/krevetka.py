@@ -35,6 +35,9 @@ import openai
 from lingua import Language, LanguageDetectorBuilder
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.types import Message, FSInputFile, InputRichMessage
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+
+import report_card
 from aiogram.filters import Command
 from aiogram.enums import ChatAction
 from aiogram.client.default import DefaultBotProperties
@@ -742,8 +745,83 @@ PHOTO_DEBOUNCE_DELAY = 1.5  # seconds — albums arrive within ~0.5-1s
 # per user_id: {"photos": [file_id], "caption": str, "task": asyncio.Task, "reply_msg": Message}
 _photo_buffer: dict[int, dict] = {}
 
-# Per-user active subprocess — kill old request when new message arrives
+# Per-user active subprocess — the turn /stop interrupts
 _active_procs: dict[int, "asyncio.subprocess.Process"] = {}
+
+# One turn at a time per user (owner, 09.12.2026). A new message - text, voice, photo or file -
+# never interrupts the running turn: it waits in line and starts when that turn is done. Only
+# /stop interrupts. Before this, text killed the running turn while voice/photo/file ran alongside
+# it, and two turns at once on one session fork it - that is how a whole answer was lost that night.
+_turn_locks: dict[int, asyncio.Lock] = {}
+_stopped_by_owner: set[int] = set()
+STOP_NOTE = ("[Note from the bot: the owner pressed /stop and interrupted your previous turn before "
+             "it finished. Whatever it was doing is NOT complete - do not resume or redo it unless "
+             "this message asks for it.]\n\n")
+
+
+def _turn_lock(user_id: int) -> asyncio.Lock:
+    return _turn_locks.setdefault(user_id, asyncio.Lock())
+
+
+class _queued:
+    """`async with _queued(uid):` - wait for this user's running turn to finish, then hold the line."""
+
+    def __init__(self, user_id: int):
+        self.user_id, self.lock = user_id, _turn_lock(user_id)
+
+    async def __aenter__(self):
+        if self.lock.locked():
+            logger.info(f"uid={self.user_id}: a turn is running, this one waits in line")
+        await self.lock.acquire()
+
+    async def __aexit__(self, *exc):
+        self.lock.release()
+
+
+def _with_stop_note(user_id: int, text: str) -> str:
+    """The first turn after /stop learns that the previous one was cut off on purpose."""
+    if user_id in _stopped_by_owner:
+        _stopped_by_owner.discard(user_id)
+        return STOP_NOTE + text
+    return text
+
+
+def _kill_turn_tree(pid: int) -> int:
+    """SIGKILL a turn's `claude -p` and everything it started (shells, scripts, subagents) - but
+    never a durable job: those run in their own krevetka-job-* scope (or carry KREVETKA_JOB_ID) and
+    must outlive the turn by design. Returns the number of processes killed."""
+    def is_job(p: int) -> bool:
+        try:
+            if "krevetka-job-" in Path(f"/proc/{p}/cgroup").read_text():
+                return True
+            return b"KREVETKA_JOB_ID=" in Path(f"/proc/{p}/environ").read_bytes()
+        except OSError:
+            return False
+
+    def children(p: int) -> list[int]:
+        out: list[int] = []
+        try:
+            for t in os.listdir(f"/proc/{p}/task"):
+                out += [int(x) for x in Path(f"/proc/{p}/task/{t}/children").read_text().split()]
+        except (OSError, ValueError):
+            pass
+        return out
+
+    tree, stack = [], [pid]
+    while stack:
+        p = stack.pop()
+        if p != pid and is_job(p):
+            continue
+        tree.append(p)
+        stack.extend(children(p))
+    killed = 0
+    for p in tree:
+        try:
+            os.kill(p, 9)
+            killed += 1
+        except OSError:
+            pass
+    return killed
 
 
 async def _flush_buffer(user_id: int, bot: Bot):
@@ -766,40 +844,36 @@ async def _run_turn(user_id: int, full_text: str, reply_msg: Message, bot: Bot,
     """One turn in the user's REAL session: run the model, persist the session, post the result.
 
     Split out of _flush_buffer so a turn can also be raised by something other than an incoming
-    Telegram message — see _followup_turn(). `preempt` is what tells the two apart: a real message
-    from the owner kills whatever is running (he changed his mind, that is the point), while a
-    synthetic follow-up must never do that — it waits its turn instead.
+    Telegram message — see _followup_turn(). Either way it waits in line behind a running turn
+    (nothing interrupts a turn except /stop). `preempt=False` marks a synthetic follow-up: it waits
+    at most FOLLOWUP_WAIT_SEC and is then dropped — a stale «перепроверь» landing an hour later is
+    worse than none. (The name is historical: until 09.12.2026 a real message killed the old turn.)
     """
+    lock = _turn_lock(user_id)
+    if preempt:
+        async with _queued(user_id):
+            await _run_turn_locked(user_id, full_text, reply_msg, bot)
+        return
+    try:
+        await asyncio.wait_for(lock.acquire(), FOLLOWUP_WAIT_SEC)
+    except asyncio.TimeoutError:
+        logger.warning(f"followup for uid={user_id} dropped — chat busy {FOLLOWUP_WAIT_SEC}s")
+        return
+    try:
+        await _run_turn_locked(user_id, full_text, reply_msg, bot)
+    finally:
+        lock.release()
+
+
+async def _run_turn_locked(user_id: int, full_text: str, reply_msg: Message, bot: Bot) -> None:
     provider = get_active_provider(user_id)
     session_id = get_session_id(user_id, provider)
     lang = detect_language(full_text)
     logger.info(f"Detected language: {lang}, provider={provider}")
 
-    # Kill any in-progress request for this user — new message preempts the old one
-    prev_proc = _active_procs.get(user_id)
-    if prev_proc and prev_proc.returncode is None:
-        if not preempt:
-            # A synthetic follow-up arriving mid-conversation must not cut the owner off. Wait for
-            # the live turn to finish; if it runs longer than this, drop the follow-up rather than
-            # queue it forever — a stale "перепроверь" landing an hour later is worse than none.
-            for _ in range(FOLLOWUP_WAIT_SEC):
-                await asyncio.sleep(1)
-                p = _active_procs.get(user_id)
-                if not p or p.returncode is not None:
-                    break
-            else:
-                logger.warning(f"followup for uid={user_id} dropped — chat busy "
-                               f"{FOLLOWUP_WAIT_SEC}s")
-                return
-        else:
-            logger.info(f"Killing previous request for uid={user_id}")
-            try:
-                prev_proc.kill()
-            except Exception:
-                pass
-
     response, new_session_id, streamed_files = await run_provider_streaming(
-        provider, full_text, session_id, reply_msg, bot, lang=lang, user_id=user_id
+        provider, _with_stop_note(user_id, full_text), session_id, reply_msg, bot, lang=lang,
+        user_id=user_id,
     )
 
     update_session_id(user_id, provider, new_session_id, session_id)
@@ -2065,6 +2139,12 @@ async def run_claude_streaming(
     new_session_id = None
     last_notif_t = 0.0
     streamed_files: list[str] = []  # [FILE] markers seen in intermediate text
+    # Text written BEFORE a tool call is only ever shown as a short progress line, and
+    # format_claude_tool_prelude() drops anything over 160 chars - so a full explanation followed by
+    # one more Edit never reached the owner (218 of 4824 turns in two weeks, 9 of them the real
+    # answer: >800 chars lost, <400 delivered; 09.12.2026). Such blocks are kept here and put in
+    # front of the final answer unless the final answer already contains them.
+    _undelivered: list[str] = []
     # Mutable so the inner heartbeat coroutine can read the latest value
     _last_visible_t = [time.monotonic()]
 
@@ -2321,6 +2401,8 @@ async def run_claude_streaming(
                         if _sf:
                             streamed_files.extend(_sf)
 
+                        if has_tool_use and len(cleaned_block.strip()) > 160:
+                            _undelivered.append(cleaned_block.strip())
                         if has_tool_use and not summary_sent_this_turn:
                             text_chunk = format_claude_tool_prelude(cleaned_block)
                             if text_chunk:
@@ -2385,7 +2467,10 @@ async def run_claude_streaming(
             PROVIDER_CLAUDE, "Ошибка при запуске Claude."
         )
     finally:
-        if user_id is not None:
+        # Free the slot only if it is still OURS: a turn that started while this one ran has
+        # registered its own process there, and popping it blindly let a follow-up skip its wait
+        # and run in parallel on the same session (09.12.2026).
+        if user_id is not None and _active_procs.get(user_id) is proc:
             _active_procs.pop(user_id, None)
         if proc is not None and proc.returncode is None:
             try:
@@ -2420,13 +2505,35 @@ async def run_claude_streaming(
             _is_retry=_is_retry, lang=lang, user_id=user_id, _force_subscription=True,
         )
 
-    # If we got nothing and had a session — retry fresh (stale session)
+    # If we got nothing and had a session — retry fresh (stale session). NOT when the process was
+    # killed by a signal (a newer message preempted it, or it was stopped on purpose): that turn was
+    # meant to end, and re-running its prompt in a fresh, context-less session only does the work a
+    # second time blind - on 09.12.2026 a killed «сделай обе» came back that way as a new session.
+    # Only /stop is silent (it already answered «⏹ Остановил»); any other kill - OOM, a crash, a
+    # stray `kill` - still tells the owner his message got no answer, instead of saying nothing.
+    _killed = proc is not None and (proc.returncode or 0) < 0
+    if _killed and not final_result:
+        logger.info(f"Turn process killed by signal {-proc.returncode}; no fresh-session retry")
+        if user_id is not None and user_id in _stopped_by_owner:
+            return "", new_session_id, streamed_files
+        return (f"⚠️ Ход оборвался (процесс убит сигналом {-proc.returncode}) - ответа нет. "
+                "Повтори сообщение, если оно ещё нужно."), new_session_id, streamed_files
     if not final_result and session_id and not _is_retry:
         logger.warning("Empty result with session → retrying without session")
         return await run_claude_streaming(
-            prompt, None, reply_msg, bot, files, _is_retry=True,
+            prompt, None, reply_msg, bot, files, _is_retry=True, lang=lang, user_id=user_id,
             _force_subscription=_force_subscription,
         )
+
+    # Only when the delivered answer is SHORT: that is the failure shape (the real answer above, a
+    # one-line closing below). A full final answer means the mid-turn texts were working notes, and
+    # gluing them on would only make answers longer - the owner's hard rule is length = substance.
+    if final_result and _undelivered and not is_error and len(final_result) < 600:
+        _missing = [t for t in dict.fromkeys(_undelivered) if t[:120] not in final_result]
+        if _missing:
+            logger.info(f"Prepending {len(_missing)} undelivered pre-tool text block(s) "
+                        f"({sum(map(len, _missing))} chars) to the {len(final_result)}-char answer")
+            final_result = "\n\n".join(_missing + [final_result])
 
     return final_result or "Не получил ответ от модели. Попробуй ещё раз.", new_session_id, streamed_files
 
@@ -2655,7 +2762,7 @@ async def run_codex_streaming(
         logger.exception("Error in Codex streaming")
         event_error = event_error or "Ошибка при запуске Codex."
     finally:
-        if user_id is not None:
+        if user_id is not None and _active_procs.get(user_id) is proc:   # only our own slot
             _active_procs.pop(user_id, None)
         if proc is not None and proc.returncode is None:
             try:
@@ -2677,7 +2784,7 @@ async def run_codex_streaming(
     if not final_result and session_id and not _is_retry:
         logger.warning("Empty Codex result with session → retrying without session")
         return await run_codex_streaming(
-            prompt, None, reply_msg, bot, files, _is_retry=True, lang=lang
+            prompt, None, reply_msg, bot, files, _is_retry=True, lang=lang, user_id=user_id
         )
 
     if event_error and not final_result:
@@ -2752,6 +2859,105 @@ async def cmd_new(message: Message):
     sessions.pop(str(message.from_user.id), None)
     save_sessions(provider, sessions)
     await message.answer(f"🗑 Session cleared for provider: {provider}.")
+
+
+# ── /report: twin's daily report behind a confirmed card (owner, 09.12.2026) ──
+# Logic (date, window, already-built / running checks) is in report_card.py; here only Telegram.
+REPORT_INSTANCES = {"twin"}
+_report_cards: dict[str, dict] = {}      # nonce -> {"day": date, "used": bool}; lost on restart
+
+
+def _report_keyboard(nonce: str, mode: str) -> InlineKeyboardMarkup:
+    no = InlineKeyboardButton(text="Отмена" if mode != "close" else "Закрыть",
+                              callback_data=f"rep:no:{nonce}", style="danger")
+    if mode == "close":
+        return InlineKeyboardMarkup(inline_keyboard=[[no]])
+    go = InlineKeyboardButton(text="Запустить" if mode == "launch" else "Всё равно перезапустить",
+                              callback_data=f"rep:go:{nonce}", style="success")
+    return InlineKeyboardMarkup(inline_keyboard=[[go, no]])
+
+
+@router.message(Command("report"))
+async def cmd_report(message: Message):
+    user_id = message.from_user.id
+    if not is_allowed(user_id):
+        return
+    if INSTANCE_NAME not in REPORT_INSTANCES:
+        await message.answer("Команда /report есть только в близнеце-1.", parse_mode=None)
+        return
+    st = report_card.state(jobs_dir=JOBS_DIR)
+    text, mode = report_card.card(st)
+    nonce = os.urandom(6).hex()
+    _report_cards[nonce] = {"day": st["day"], "used": False}
+    await message.answer(text, parse_mode=None, reply_markup=_report_keyboard(nonce, mode))
+
+
+@router.callback_query(F.data.startswith("rep:"))
+async def cb_report(cb: CallbackQuery, bot: Bot):
+    user_id = cb.from_user.id
+    if not is_allowed(user_id):
+        await cb.answer()
+        return
+    _, action, nonce = (cb.data.split(":") + ["", ""])[:3]
+    entry = _report_cards.get(nonce)
+    old = cb.message.text or ""
+    if entry is None or entry["used"]:
+        await cb.answer("Карточка уже использована или устарела. Нажми /report заново.", show_alert=True)
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    entry["used"] = True                  # one press only, whichever button
+    now_s = datetime.now(report_card.KYIV).strftime("%H:%M")
+    if action != "go":
+        await cb.answer("Отменено")
+        await cb.message.edit_text(old + f"\n\n❌ Отменено в {now_s}.", parse_mode=None, reply_markup=None)
+        return
+    st = report_card.state(jobs_dir=JOBS_DIR)
+    why = None
+    if st["day"] != entry["day"]:
+        why = "дата сменилась с момента карточки"
+    elif st["open"]:
+        why = "окно ещё не закрыто"
+    elif st["running"]:
+        why = "отчёт на эту дату уже строится"
+    if why:
+        await cb.answer(f"Не запустил: {why}. Нажми /report заново.", show_alert=True)
+        await cb.message.edit_text(old + f"\n\n⛔ Не запущено: {why}.", parse_mode=None, reply_markup=None)
+        return
+    await cb.answer("Запускаю")
+    await cb.message.edit_text(old + f"\n\n▶️ Запущено в {now_s}.", parse_mode=None, reply_markup=None)
+    text = report_card.launch_text(st["day"])
+    logger.info(f"/report uid={user_id}: launched for {st['day'].isoformat()}")
+    echo = await bot.send_message(user_id, f"▶️ {text}", parse_mode=None)
+    await _run_turn(user_id, text, echo, bot, preempt=True)
+
+
+@router.message(Command("_"))
+async def cmd_separator(message: Message):
+    if is_allowed(message.from_user.id):
+        await message.answer("Это разделитель в меню - здесь нет команды.", parse_mode=None)
+
+
+@router.message(Command("stop"))
+async def cmd_stop(message: Message):
+    """Interrupt ONLY the turn running right now in this chat. Messages already waiting in line are
+    left alone (after a mistake the owner usually writes what he meant next), and durable jobs are
+    never touched - see _kill_turn_tree."""
+    user_id = message.from_user.id
+    if not is_allowed(user_id):
+        return
+    proc = _active_procs.get(user_id)
+    if not proc or proc.returncode is not None:
+        await message.answer("Сейчас ничего не выполняется. Долгие задачи /stop не трогает.",
+                             parse_mode=None)
+        return
+    n = _kill_turn_tree(proc.pid)
+    _stopped_by_owner.add(user_id)
+    logger.info(f"/stop uid={user_id}: killed the running turn (pid {proc.pid}, {n} processes)")
+    await message.answer("⏹ Остановил текущий ход. Долгие задачи продолжают работать.",
+                         parse_mode=None)
 
 
 @router.message(Command("provider"))
@@ -2892,7 +3098,6 @@ async def _flush_photo_buffer(user_id: int, bot: Bot, delay: float = PHOTO_DEBOU
                            else f"{icon} Отримав {count} {word}, обробляю...")
 
     provider = get_active_provider(user_id)
-    session_id = get_session_id(user_id, provider)
 
     if count == 1:
         prompt = f"I'm sending you an image. {caption}"
@@ -2907,9 +3112,13 @@ async def _flush_photo_buffer(user_id: int, bot: Bot, delay: float = PHOTO_DEBOU
 
     lang = detect_language(caption) if caption != DEFAULT_IMAGE_CAPTION else "Russian"
 
-    response, new_session_id, streamed_files = await run_provider_streaming(
-        provider, prompt, session_id, reply_msg, bot, files=tmp_paths, lang=lang
-    )
+    async with _queued(user_id):
+        session_id = get_session_id(user_id, provider)
+        response, new_session_id, streamed_files = await run_provider_streaming(
+            provider, _with_stop_note(user_id, prompt), session_id, reply_msg, bot,
+            files=tmp_paths, lang=lang, user_id=user_id,
+        )
+        update_session_id(user_id, provider, new_session_id, session_id)
 
     # Cleanup temp files — only the ones we created. An .inbox copy is deliberately kept.
     for p in to_delete:
@@ -2917,8 +3126,6 @@ async def _flush_photo_buffer(user_id: int, bot: Bot, delay: float = PHOTO_DEBOU
             os.unlink(p)
         except OSError:
             pass
-
-    update_session_id(user_id, provider, new_session_id, session_id)
 
     response_no_files, file_paths = extract_file_blocks(response)
     cleaned_response, voice_blocks = extract_voice_blocks(response_no_files)
@@ -3104,15 +3311,16 @@ async def handle_voice(message: Message, bot: Bot):
         return
 
     provider = get_active_provider(user_id)
-    session_id = get_session_id(user_id, provider)
     lang = detect_language(text)
     logger.info(f"Detected language (voice): {lang}, provider={provider}")
 
-    response, new_session_id, streamed_files = await run_provider_streaming(
-        provider, text, session_id, message, bot, lang=lang
-    )
-
-    update_session_id(user_id, provider, new_session_id, session_id)
+    async with _queued(user_id):
+        session_id = get_session_id(user_id, provider)
+        response, new_session_id, streamed_files = await run_provider_streaming(
+            provider, _with_stop_note(user_id, text), session_id, message, bot, lang=lang,
+            user_id=user_id,
+        )
+        update_session_id(user_id, provider, new_session_id, session_id)
 
     response_no_files, file_paths = extract_file_blocks(response)
     cleaned_response, voice_blocks = extract_voice_blocks(response_no_files)
@@ -3198,13 +3406,15 @@ async def _run_doc_turn(user_id: int, batch: dict, bot: Bot):
     )
 
     provider = get_active_provider(user_id)
-    session_id = get_session_id(user_id, provider)
     lang = detect_language(caption) if caption else detect_language(files[0][1] or "")
 
-    response, new_session_id, streamed_files = await run_provider_streaming(
-        provider, prompt, session_id, message, bot, lang=lang
-    )
-    update_session_id(user_id, provider, new_session_id, session_id)
+    async with _queued(user_id):
+        session_id = get_session_id(user_id, provider)
+        response, new_session_id, streamed_files = await run_provider_streaming(
+            provider, _with_stop_note(user_id, prompt), session_id, message, bot, lang=lang,
+            user_id=user_id,
+        )
+        update_session_id(user_id, provider, new_session_id, session_id)
 
     response_no_files, file_paths = extract_file_blocks(response)
     cleaned_response, voice_blocks = extract_voice_blocks(response_no_files)
@@ -3713,6 +3923,25 @@ async def main():
 
     print("Bot running. Send a message on Telegram.")
     update_runtime_state(runtime_state, phase="startup_ready")
+
+    # The command menu (the «/» button next to the input field), set on every start so each door
+    # carries the same list. Not on `watch`: its buttons live in watch_ui. Never fatal.
+    if not validate_startup and INSTANCE_NAME != "watch":
+        try:
+            from aiogram.types import BotCommand
+            # /report first and a dead separator under it, so a sleepy thumb aiming at /report
+            # cannot land on /stop (owner, 09.12.2026). Only where the report lives.
+            top = ([BotCommand(command="report", description="Отчёт на сегодня - дата, проверка, запуск"),
+                    BotCommand(command="_", description="──────────")]
+                   if INSTANCE_NAME in REPORT_INSTANCES else [])
+            await bot.set_my_commands(top + [
+                BotCommand(command="stop", description="Остановить текущий ход (долгие задачи не трогает)"),
+                BotCommand(command="status", description="Модель и состояние бота"),
+                BotCommand(command="new", description="Новый разговор - забыть контекст этого чата"),
+                BotCommand(command="auth", description="Подписка или API-ключ"),
+            ])
+        except Exception as e:
+            logger.warning(f"set_my_commands failed: {type(e).__name__}: {e}")
 
     runtime_ok = ensure_local_runtime()
     if not runtime_ok:
