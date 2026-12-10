@@ -19,7 +19,9 @@ _VOICE_RE = re.compile(
     r'(?m)^\s*\[VOICE\s+lang=["\'](\w+)["\'](?:\s+speed=["\']([0-9.]+)["\'])?\s*\](.*?)\[/VOICE\]',
     re.DOTALL,
 )
-_FILE_RE = re.compile(r'(?im)^\s*\[FILE[:\s]\s*(/[a-zA-Z0-9_./-]+)\s*\](?:\s*\[/FILE\])?')
+# Same pattern as krevetka.py: any path without spaces. The old ASCII-only class let a Cyrillic
+# path (РЕР_08.12.2026.docx) leak into the room as literal text.
+_FILE_RE = re.compile(r'(?im)^\s*\[FILE[:\s]\s*(/[^\]\s]+)\s*\](?:\s*\[/FILE\])?')
 
 _MEDIA = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
           "webp": "image/webp"}

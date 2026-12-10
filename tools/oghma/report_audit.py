@@ -29,6 +29,11 @@ speech only said «ты знаешь что делать»; opus marked that one
 caught a plural I had missed myself («поранених» for one wounded man). So the default is opus — the
 whole point of this pass is the line nobody else questions. ~23 s per line, so a 117-line report is
 about 8 minutes at six workers: durable-job work, not inline.
+
+**How the model is called** (10.12.2026): LEAN by default — `lean_call.ask_lean()`, the same prompt
+in a bare cwd with no tools and no CLAUDE.md, ~6k tokens a call instead of ~64k. Switch:
+`lean_config.json`; `--invoke legacy` forces the old call for one run. Why, the A/B behind it and
+how to re-run it: knowledge/upstream/lean-calls-ab.md.
 """
 from __future__ import annotations
 
@@ -40,6 +45,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lean_call import ask_lean, lean_enabled  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 OUT = REPO / "knowledge" / "upstream" / "reports_out"
@@ -80,7 +88,19 @@ def speech_block(src: dict, refs: list) -> str:
     return "\n".join(out) if out else "(немає)"
 
 
-def ask(model: str, prompt: str) -> str:
+USAGE: list = []      # per-call token usage of lean calls (legacy calls report none)
+
+
+def ask(model: str, prompt: str, lean: bool = False) -> str:
+    # lean = the same prompt without the agent harness around it (tools/upstream/lean_call.py);
+    # the legacy branch below is kept byte for byte as the rollback path.
+    if lean:
+        try:
+            text, usage = ask_lean(model, prompt, timeout=180)
+            USAGE.append(usage)
+            return text
+        except subprocess.TimeoutExpired:
+            return "ВЕРДИКТ: не встановлено\nНЕ ПІДТВЕРДЖЕНО: -\nЦИТАТА: (таймаут)"
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
     try:
         p = subprocess.run(["claude", "-p", "--model", model, "--effort", "medium", prompt],
@@ -104,7 +124,12 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0, help="audit only the first N lines (testing)")
     ap.add_argument("--flagged", action="store_true",
                     help="audit only what report_check flagged, instead of every line")
+    ap.add_argument("--invoke", choices=["lean", "legacy"],
+                    help="how to call the model; default from tools/upstream/lean_config.json")
+    ap.add_argument("--out", help="write the report here instead of reports_out/AUDIT_<day>.md")
+    ap.add_argument("--dump", help="also write every line's verdict and answer as JSON (A/B runs)")
     a = ap.parse_args()
+    lean = (a.invoke == "lean") if a.invoke else lean_enabled()
 
     ev_path = Path(a.events) if a.events else OUT / f"ZVIT_{a.day}_events.json"
     events = json.loads(ev_path.read_text(encoding="utf-8"))
@@ -135,12 +160,13 @@ def main() -> int:
     except Exception as e:                      # noqa: BLE001 — never lose the audit over the pre-pass
         pre = f"(механічна перевірка не вийшла: {e!r})"
 
-    print(f"аудит {len(todo)} рядків, модель {a.model}, потоків {a.workers}", file=sys.stderr)
+    print(f"аудит {len(todo)} рядків, модель {a.model}, потоків {a.workers}, "
+          f"виклик {'lean' if lean else 'legacy'}", file=sys.stderr)
 
     def one(e: dict) -> tuple:
         prompt = PROMPT.format(time=e.get("time", ""), line=e.get("text", ""),
                                speech=speech_block(src, e.get("_src_ref")))
-        return e, ask(a.model, prompt)
+        return e, ask(a.model, prompt, lean)
 
     results = []
     with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
@@ -170,10 +196,16 @@ def main() -> int:
         lines += [f"  перехоплення: {', '.join(e.get('_src_ref') or [])}", ""]
     lines += ["## підсумок", ""] + [f"- {k}: {v}" for k, v in sorted(counts.items())]
 
-    dest = OUT / f"AUDIT_{a.day}.md"
+    dest = Path(a.out) if a.out else OUT / f"AUDIT_{a.day}.md"
     dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if a.dump:
+        Path(a.dump).write_text(json.dumps({
+            "mode": "lean" if lean else "legacy", "usage": USAGE,
+            "lines": [{"time": e.get("time"), "text": e.get("text"), "refs": e.get("_src_ref"),
+                       "verdict": verdict_of(ans), "answer": ans} for e, ans in results],
+        }, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(lines[:60]))
-    print(f"\nзбережено: {dest.relative_to(REPO)}", file=sys.stderr)
+    print(f"\nзбережено: {dest}", file=sys.stderr)
     return 0
 
 

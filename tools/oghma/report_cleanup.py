@@ -27,12 +27,15 @@ come back to me and I decide, line by line.
 Writes `CLEANUP_<day>.md` next to the report. Stdlib only.
 
 **Switching it off** is one file: `tools/upstream/cleanup_config.json` -> `{"enabled": false}`. The
-script then does nothing and says so, and the cycle is exactly what it was before this pass
-existed. Nothing else in the pipeline depends on it.
+script then does nothing and says so. The POW pass and the end of the cycle still hang off this
+pass's follow-up (tools/hooks/durable_commands.json), which fires anyway and finds no CLEANUP file.
 
 The model call here is line-only on purpose - no intercepts. The excess-detail question is about
 what the LINE says, not about what the speech holds, so the prompt stays small and a full report
 costs minutes rather than the audit's eight. Grounding is the mechanical pass's job.
+
+**How the model is called** (10.12.2026): LEAN by default, same as report_audit.py — see
+`lean_call.py` and knowledge/upstream/lean-calls-ab.md; `--invoke legacy` forces the old call.
 """
 from __future__ import annotations
 
@@ -44,6 +47,9 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lean_call import ask_lean, lean_enabled  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 OUT = REPO / "knowledge" / "upstream" / "reports_out"
@@ -158,7 +164,19 @@ def ungrounded(text: str, speech: str) -> list:
     return bad
 
 
-def ask(model: str, prompt: str) -> str:
+USAGE: list = []      # per-call token usage of lean calls (legacy calls report none)
+
+
+def ask(model: str, prompt: str, lean: bool = False) -> str:
+    # lean = the same prompt without the agent harness around it (tools/upstream/lean_call.py);
+    # the legacy branch below is kept byte for byte as the rollback path.
+    if lean:
+        try:
+            text, usage = ask_lean(model, prompt, timeout=120)
+            USAGE.append(usage)
+            return text
+        except subprocess.TimeoutExpired:
+            return "ВЕРДИКТ: чисто\nЗАЙВЕ: -\nЧОМУ: (таймаут)"
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
     try:
         p = subprocess.run(["claude", "-p", "--model", model, "--effort", "medium", prompt],
@@ -181,7 +199,12 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--no-model", action="store_true", help="mechanical pass only, no model calls")
+    ap.add_argument("--invoke", choices=["lean", "legacy"],
+                    help="how to call the model; default from tools/upstream/lean_config.json")
+    ap.add_argument("--out", help="write the report here instead of reports_out/CLEANUP_<day>.md")
+    ap.add_argument("--dump", help="also write every line's verdict and answer as JSON (A/B runs)")
     a = ap.parse_args()
+    lean = (a.invoke == "lean") if a.invoke else lean_enabled()
 
     if not enabled():
         print(f"чистка вимкнена у {CONFIG.relative_to(REPO)} — нічого не роблю", file=sys.stderr)
@@ -239,10 +262,11 @@ def main() -> int:
     # --- step 2: model, line only
     counts: dict = {}
     if not a.no_model:
-        print(f"чистка {len(todo)} рядків, модель {a.model}, потоків {a.workers}", file=sys.stderr)
+        print(f"чистка {len(todo)} рядків, модель {a.model}, потоків {a.workers}, "
+              f"виклик {'lean' if lean else 'legacy'}", file=sys.stderr)
 
         def one(e: dict) -> tuple:
-            return e, ask(a.model, PROMPT.format(time=e.get("time", ""), line=e.get("text", "")))
+            return e, ask(a.model, PROMPT.format(time=e.get("time", ""), line=e.get("text", "")), lean)
 
         results = []
         with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
@@ -267,10 +291,16 @@ def main() -> int:
               f"- задовгих рядків: {len(long_hits)}"]
     lines += [f"- модель «{k}»: {v}" for k, v in sorted(counts.items())]
 
-    dest = OUT / f"CLEANUP_{a.day}.md"
+    dest = Path(a.out) if a.out else OUT / f"CLEANUP_{a.day}.md"
     dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if a.dump and not a.no_model:
+        Path(a.dump).write_text(json.dumps({
+            "mode": "lean" if lean else "legacy", "usage": USAGE,
+            "lines": [{"time": e.get("time"), "text": e.get("text"),
+                       "verdict": verdict_of(ans), "answer": ans} for e, ans in results],
+        }, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(lines[:60]))
-    print(f"\nзбережено: {dest.relative_to(REPO)}", file=sys.stderr)
+    print(f"\nзбережено: {dest}", file=sys.stderr)
     return 0
 
 

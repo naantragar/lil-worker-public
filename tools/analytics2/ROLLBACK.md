@@ -75,8 +75,12 @@ To go back: `--layout current` restores the old elected header exactly.
 
 ## Layout trial (2026-09-02, `--layout`) — the other three modes, not default
 
+**Default today: `composed`** (`run.py` argparse: `--layout` choices `composed|current|denominator|
+registry|sector`, `default="composed"`; see the section above). The text below describes the trial
+as it was set up the same morning, before `composed` was chosen.
+
 `--layout current|denominator|registry` picked the block header and grouping. `current` is the old
-behaviour bit-for-bit and stays the default, so nothing ships differently until we choose. The other
+behaviour bit-for-bit and was the default during the trial (no longer — see above). The other
 two are pure presentation (`apply_layout()`), and combine with `--render-only`, so all three
 versions of one day are built from ONE events file in seconds and differ by nothing but the rule.
 

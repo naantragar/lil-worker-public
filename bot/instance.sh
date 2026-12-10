@@ -44,15 +44,15 @@ inst_pid()  { echo "$INSTANCES_DIR/$1/lil_worker.pid"; }
 inst_log()  { echo "$INSTANCES_DIR/$1/lil_worker.log"; }
 
 resolve_model() {
-  # Короткие алиасы → полные id; иначе как есть; пусто → sonnet
-  # Keep these in step with CLAUDE.md's model list. They drifted a whole generation behind once
-  # (opus still meant 4-8 after opus 5 shipped), and the failure is silent: the instance is simply
-  # created on an older model and nobody notices.
+  # Short aliases → full ids; anything else as is; empty → the current default (opus 5.5).
+  # Keep these in step with CLAUDE.md's model list. They drifted a whole generation behind TWICE
+  # (opus meant 4-8 after opus 5 shipped, then 5 after everything moved to 5.5), and the failure is
+  # silent: the instance is simply created on an older model and nobody notices.
   case "$1" in
-    opus)   echo "claude-opus-5" ;;
+    opus)   echo "claude-opus-5-5" ;;
     sonnet) echo "claude-sonnet-5" ;;
     haiku)  echo "claude-haiku-4-5" ;;
-    "")     echo "claude-sonnet-5" ;;
+    "")     echo "claude-opus-5-5" ;;
     *)      echo "$1" ;;
   esac
 }
@@ -83,7 +83,9 @@ LIL_WORKER_INSTANCE=$name
 CLAUDE_MODEL=$full_model
 EOF
 
-  echo "{\"model\": \"$full_model\"}" > "$dir/model_config.json"
+  # Effort is decided in the same write as the model (a level means different thinking on different
+  # models); without the key a new instance inherited whatever the global effortLevel was.
+  echo "{\"model\": \"$full_model\", \"effort\": \"medium\"}" > "$dir/model_config.json"
 
   echo "✅ Инстанс '$name' создан:"
   echo "   каталог:  $dir"

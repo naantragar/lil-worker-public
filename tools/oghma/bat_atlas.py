@@ -62,7 +62,11 @@ HERE = Path(__file__).resolve().parent / "atlas"
 GAZ = REPO / "knowledge" / "upstream" / "geo" / "gazetteer.json"
 TILES = Path("/var/lib/upstream-tiles/www/upstream.pmtiles")
 PMT = next(Path("/var/lib/upstream-tiles/bin").glob("pmtiles*"), None)
-NM = Path("~/upstream-system/web/node_modules")
+# Our own copy of the three map libraries (leaflet 1.9.4, protomaps-leaflet 5.1.0, pmtiles 4.5.0).
+# Until 09.12.2026 this read upstream's web/node_modules; that day upstream's «Мапа» moved to MapLibre and
+# its `npm ci` removed Leaflet, and the atlas run inside after_footer.sh failed. Never borrow another
+# project's node_modules again: refresh with `npm pack <pkg>@<ver>` into this directory.
+NM = HERE / "vendor"
 BBOX = (35.55, 47.15, 36.95, 48.15)          # w, s, e, n — Huliaipole / Polohy sector with margin
 MAXZOOM = 13                                 # z13 ≈ 13 MB; deeper zooms are drawn from it
 COVER = 0.10                                  # share of a frequency's intercepts that carry the battalion's men

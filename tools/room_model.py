@@ -35,8 +35,11 @@ GLOBAL_CFG = REPO / "bot" / "model_config.json"
 
 # Ids known good at the time of writing. Not a whitelist of what may be used — anything else is
 # allowed too, it just has to pass the smoke test first.
-KNOWN = {"claude-opus-5", "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5"}
-ALIASES = {"opus": "claude-opus-5", "sonnet": "claude-sonnet-5", "haiku": "claude-haiku-4-5"}
+KNOWN = {"claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5",
+         "claude-haiku-4-5"}
+# `opus` means the current flagship. It pointed at claude-opus-5 for weeks after everything moved to
+# 5.5, so a bare «opus» in a room quietly downgraded it. Without --effort the room keeps its effort.
+ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5", "haiku": "claude-haiku-4-5"}
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
 

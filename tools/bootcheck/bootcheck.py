@@ -109,7 +109,12 @@ def cron_processes(min_age: float = 600) -> dict[str, str]:
         if not d.name.isdigit():
             continue
         try:
-            if "cron.service" not in (d / "cgroup").read_text():
+            cg = (d / "cgroup").read_text()
+            # krevetka-*: since 09.12.2026 a restarted bot lives in its own krevetka-bot-*.scope (or,
+            # before that change, in a krevetka-idle-restart-* unit). Watching cron's cgroup only made
+            # every bot look «off since 4 h» to the snapshot - and a bot missing after a boot would
+            # then not have been reported at all.
+            if "cron.service" not in cg and "/krevetka-" not in cg:
                 continue
             stat = (d / "stat").read_text().rsplit(")", 1)[1].split()
             ppid, start_ticks = stat[1], int(stat[19])

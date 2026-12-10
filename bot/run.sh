@@ -60,6 +60,34 @@ snapshot_last_good() {
   cp "$SCRIPT_DIR/runtime_ctl.py" "$LAST_GOOD_DIR/runtime_ctl.py" 2>/dev/null || true
 }
 
+# The rollback copy is taken only from code that has PROVEN itself, never at launch. Until 10.12.2026
+# `start` snapshotted right after nohup, before any health check: a bot that started, lived past
+# restart_crab.sh's 5 s check and died a minute later was restarted by the supervisor through `start`
+# — which made the broken code the «last good» copy, so every later rollback restored the bug.
+# Now the cron supervisor promotes the running code only when ALL hold: the bot is healthy, it has
+# been up >= LAST_GOOD_PROVEN_SEC, and krevetka.py has not changed since that process started (python
+# reads the file once, so a newer mtime means the file on disk is NOT what has been proving itself).
+LAST_GOOD_PROVEN_SEC=600
+
+promote_last_good_if_proven() {
+  local pid up started mtime
+  pid="$(cat "$PID_FILE" 2>/dev/null)"
+  case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 0
+  up="$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')"
+  case "$up" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$up" -ge "$LAST_GOOD_PROVEN_SEC" ] || return 0
+  started=$(( $(date +%s) - up ))
+  # ctime, not mtime: a restore with a preserved old mtime (cp -p, tar, rsync -a) still bumps ctime.
+  mtime="$(stat -c %Z "$BOT_SCRIPT" 2>/dev/null || echo 0)"
+  [ "$mtime" -le "$started" ] || return 0
+  # run.sh is compared too: restore-last-good puts it back, and a copy that differs only in run.sh
+  # would otherwise never refresh (10.12.2026 the copy kept the pre-fix run.sh with the start snapshot).
+  cmp -s "$BOT_SCRIPT" "$LAST_GOOD_DIR/krevetka.py" && cmp -s "$0" "$LAST_GOOD_DIR/run.sh" && return 0
+  snapshot_last_good
+  echo "[$(date '+%F %T')] last_good: promoted the running krevetka.py + run.sh (up ${up}s, healthy, unchanged since start)"
+}
+
 restore_last_good() {
   if [ ! -f "$LAST_GOOD_DIR/krevetka.py" ] || [ ! -f "$LAST_GOOD_DIR/run.sh" ]; then
     echo "Rollback unavailable: no last-known-good snapshot"
@@ -308,7 +336,8 @@ case "$1" in
       PYTHONUNBUFFERED=1 "$VENV_PYTHON" "$BOT_SCRIPT" >> "$LOG_FILE" 2>&1 &
     echo $! > "$PID_FILE"
     echo "Started (PID $!)"
-    snapshot_last_good
+    # No snapshot here any more: the rollback copy is promoted by `supervise` once this code has proven
+    # itself (promote_last_good_if_proven). Snapshotting at launch let a crashing bot become «last good».
     # SINGLE-SUPERVISOR model: the crontab health-check (`health || (sleep 5; health) || restart`) is
     # the ONE supervisor. run.sh deliberately no longer resurrects watchdog.sh here — two supervisors
     # firing `start`/`restart` in the same window caused a TOCTOU double-launch/self-kill race
@@ -397,11 +426,11 @@ case "$1" in
       _sup_prune_ledger "$now" >/dev/null
     }
 
-    # (a) healthy now -> reset breaker + prune, done
-    if bot_is_healthy; then _sup_reset_if_healthy; exit 0; fi
+    # (a) healthy now -> reset breaker + prune, promote proven code to the rollback copy, done
+    if bot_is_healthy; then _sup_reset_if_healthy; promote_last_good_if_proven; exit 0; fi
     # (b) debounce a single transient blip
     sleep 5
-    if bot_is_healthy; then _sup_reset_if_healthy; exit 0; fi
+    if bot_is_healthy; then _sup_reset_if_healthy; promote_last_good_if_proven; exit 0; fi
 
     # ---- still unhealthy ----
     # (c) breaker already OPEN?
@@ -459,6 +488,21 @@ case "$1" in
   snapshot)
     snapshot_last_good
     echo "Snapshot saved to $LAST_GOOD_DIR"
+    ;;
+
+  last-good-status)
+    # Read-only: what the rollback copy is and whether the running code would be promoted now.
+    pid="$(cat "$PID_FILE" 2>/dev/null)"
+    up="$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')"
+    mtime="$(stat -c %Z "$BOT_SCRIPT" 2>/dev/null || echo 0)"
+    lg="$(stat -c '%y' "$LAST_GOOD_DIR/krevetka.py" 2>/dev/null | cut -d. -f1)"
+    echo "last_good copy:  ${lg:-none}"
+    if cmp -s "$BOT_SCRIPT" "$LAST_GOOD_DIR/krevetka.py"; then echo "same as krevetka.py: yes"; else echo "same as krevetka.py: no"; fi
+    if cmp -s "$0" "$LAST_GOOD_DIR/run.sh"; then echo "same as run.sh: yes"; else echo "same as run.sh: no (next healthy supervise refreshes it)"; fi
+    echo "bot pid ${pid:-none}, up ${up:-?}s (needs ${LAST_GOOD_PROVEN_SEC}s)"
+    if [ -n "$up" ] && [ "$mtime" -gt $(( $(date +%s) - up )) ]; then
+      echo "krevetka.py changed AFTER the bot started -> the running code is not the file; no promotion"
+    fi
     ;;
 
   restore-last-good)

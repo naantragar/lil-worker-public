@@ -70,6 +70,9 @@ WRITE_RE = re.compile(
 # lifecycle verbs, and any kill/pkill aimed at the bot process or its pid file.
 LIFECYCLE_RE = re.compile(
     r"\brestart_crab\.sh\b"
+    # restart_when_idle.sh calls restart_crab.sh / instance.sh internally, out of this regex's
+    # sight — so it must be named itself. Any new lifecycle script goes here in the same commit.
+    r"|\brestart_when_idle\.sh\b"
     r"|\brun\.sh\b[^\n]*\b(restart|stop|start)\b"
     # Both names: the entry file was renamed bot.py -> krevetka.py precisely so a fuzzy match can't
     # hit another project's bot. This regex must track that, or the "cannot kill the main bot"
@@ -170,7 +173,7 @@ UPSTREAM_DENY_BASH = [
     (r"\bdocker\b[^\n]*\b(stop|kill|rm|restart|down|update)\b[^\n]*(legacy_api_container|legacy-deploy)"
      r"|\bdocker\b[^\n]*(legacy_api_container|legacy-deploy)[^\n]*\b(stop|kill|rm|restart|down)\b",
      "the legacy upstream container belongs to another stack — hands off"),
-    (r"\b(instance\.sh|run\.sh|restart_crab\.sh|watchdog\.sh)\b",
+    (r"\b(instance\.sh|run\.sh|restart_crab\.sh|restart_when_idle\.sh|watchdog\.sh)\b",
      "krevetka's process-lifecycle scripts are main-only (you cannot even stop yourself)"),
     (r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+/(\s|$)",
      "rm -rf / — no"),
@@ -299,7 +302,7 @@ GAME_DENY_BASH = [
     (r"\bdd\b[^\n]*\bof=\s*/dev/", "raw writes to block devices are not allowed"),
     (r"\bdocker\b[^\n]*\b(system|volume|network|image|builder)\s+prune\b",
      "docker prune can destroy other projects' data"),
-    (r"\b(instance\.sh|run\.sh|restart_crab\.sh|watchdog\.sh)\b",
+    (r"\b(instance\.sh|run\.sh|restart_crab\.sh|restart_when_idle\.sh|watchdog\.sh)\b",
      "krevetka's process-lifecycle scripts are main-only (this is also what keeps a cap from "
      "lifting itself)"),
     (r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+/(\s|$)", "rm -rf / — no"),
@@ -432,7 +435,7 @@ TRUSTED_DENY_BASH = [
      "power control would take krevetka down with the box"),
     (r"\bsystemctl\b[^\n]*\b(poweroff|reboot|halt|isolate)\b",
      "systemctl power verbs would take krevetka down with the box"),
-    (r"\b(instance\.sh|run\.sh|restart_crab\.sh|watchdog\.sh)\b",
+    (r"\b(instance\.sh|run\.sh|restart_crab\.sh|restart_when_idle\.sh|watchdog\.sh)\b",
      "krevetka's process-lifecycle scripts are main-only (this is also what keeps a cap from "
      "lifting itself)"),
     (r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+/(\s|$)",

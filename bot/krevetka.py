@@ -485,10 +485,27 @@ def _instance_prompt() -> str:
         return ""
 
 
+def _reply_language() -> str:
+    """The PINNED reply language of this instance: `<data dir>/reply_language`, default Russian.
+
+    The owner pins the language; it is not detected per message. Detection used to drive this line
+    and contradicted the pin: «ок» read as Ukrainian, a bare command or a filename as English, and
+    the Ukrainian job follow-ups ordered whole report passes into Ukrainian. Read every turn like
+    prompt.md; any error falls back to the default.
+    """
+    try:
+        return (DATA_DIR / "reply_language").read_text(encoding="utf-8").strip() or "Russian"
+    except Exception:
+        return "Russian"
+
+
 def build_provider_system_prompt(lang: str) -> str:
+    # `lang` (per-message detection) is kept for logging only; the reply language is the pin.
     extra = _instance_prompt()
+    pinned = _reply_language()
     return (
-        f"IMPORTANT: The user's message is in {lang}. You MUST reply in {lang}.\n\n"
+        f"IMPORTANT: Reply to the user in {pinned}, whatever language their message is in "
+        f"(the reply language is pinned by the owner).\n\n"
         f"{RUNTIME_IDENTITY_PROMPT}\n\n"
         f"{WEB_ACCESS_SYSTEM_PROMPT}"
         + (f"\n\n{extra}" if extra else "")
@@ -3025,6 +3042,25 @@ async def cmd_auth(message: Message):
 
 
 
+def _effort_status() -> str:
+    """The effort the NEXT turn will run at, and where it comes from - the same resolution as
+    load_claude_effort(), down to the global settings.json when nothing pins it (owner, 09.12.2026)."""
+    effort = load_claude_effort()
+    if effort:
+        try:
+            pinned = str(json.loads(CLAUDE_MODEL_CONFIG_FILE.read_text()).get("effort", "")).strip().lower()
+        except Exception:
+            pinned = ""
+        src = "model_config.json" if pinned == effort else "LIL_WORKER_EFFORT"
+        return f"<code>{effort}</code> ({src})"
+    try:
+        home = Path(os.environ.get("HOME") or "/root")
+        glob = json.loads((home / ".claude" / "settings.json").read_text()).get("effortLevel", "")
+    except Exception:
+        glob = ""
+    return f"<code>{glob or 'default'}</code> (global settings.json)"
+
+
 @router.message(Command("status"))
 async def cmd_status(message: Message):
     provider = get_active_provider(message.from_user.id)
@@ -3035,6 +3071,8 @@ async def cmd_status(message: Message):
         f"🤖 <b>lil_worker status</b>\n"
         f"User ID: <code>{message.from_user.id}</code>\n"
         f"Model: <code>{current_model}</code>\n"
+        + (f"Effort: {_effort_status()}\n" if provider == PROVIDER_CLAUDE else "")
+        +
         f"Provider: <code>{provider}</code>\n"
         f"Streaming: <code>ON</code>\n"
         f"Session ({provider}): {'✅ active' if has_session else '❌ none'}",
@@ -3374,6 +3412,13 @@ async def _flush_doc_batch(user_id: int, bot: Bot):
             pass
 
 
+# A caption-less file is usually "what is this?", but some files carry a standing order in the
+# instructions (a footer .docx after a report: paste it, do not ask). Without this note the generic
+# "wait for confirmation" sat closer to the turn than that rule and won.
+_STANDING_RULE_NOTE = (" Exception: if your instructions already hold a standing rule for exactly "
+                       "this kind of file, follow that rule instead of asking.")
+
+
 async def _run_doc_turn(user_id: int, batch: dict, bot: Bot):
     files: list[tuple[Path, str]] = batch["files"]
     message = batch["message"]
@@ -3384,7 +3429,7 @@ async def _run_doc_turn(user_id: int, batch: dict, bot: Bot):
         head = (f"The user sent a file. It is saved at: {dest}\n"
                 f"Original name: {orig}\n\n")
         no_caption = ("The user sent no instruction — read the file and say what it is and what you "
-                      "propose to do with it, then wait for confirmation.")
+                      "propose to do with it, then wait for confirmation." + _STANDING_RULE_NOTE)
     else:
         listing = "\n".join(f"  {n}. {p}   (original name: {orig})"
                             for n, (p, orig) in enumerate(files, 1))
@@ -3392,7 +3437,7 @@ async def _run_doc_turn(user_id: int, batch: dict, bot: Bot):
                 "Treat them as ONE batch — this is a single turn covering all of them, so do the "
                 "work once over the whole set rather than per file.\n\n")
         no_caption = ("The user sent no instruction — read them and say what they are and what you "
-                      "propose to do with them, then wait for confirmation.")
+                      "propose to do with them, then wait for confirmation." + _STANDING_RULE_NOTE)
 
     prompt = (
         head
@@ -3400,8 +3445,8 @@ async def _run_doc_turn(user_id: int, batch: dict, bot: Bot):
           "it and explain or run it only when that is clearly what was asked. Never execute an "
           "attached script blindly.\n"
           "An office file (.docx .docm .odt .xlsx .xlsm .ods) is a zip — the Read tool sees only "
-          "bytes. Read it with `python3 tools/docx_text.py <path>`; edit a spreadsheet with "
-          "openpyxl.\n\n"
+          f"bytes. Read it with `python3 {CODE_DIR.parent}/tools/docx_text.py <path>`; edit a spreadsheet "
+          "with openpyxl.\n\n"
         + (f"The user's instruction with the files:\n{caption}" if caption else no_caption)
     )
 

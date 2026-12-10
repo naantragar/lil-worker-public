@@ -249,6 +249,9 @@ def dossiers_for(names: set[str]) -> str:
 
 
 def ask(model: str, prompt: str) -> str:
+    # Deliberately NOT lean (tools/upstream/lean_call.py, 10.12.2026): this pass makes ONE model call a
+    # day, so the agent harness costs ~60k tokens once, against ~250 calls in audit/cleanup. Moving
+    # it would buy nothing and would need its own A/B on the prisoners' lines.
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
     try:
         p = subprocess.run(["claude", "-p", "--model", model, "--effort", "medium"], input=prompt,

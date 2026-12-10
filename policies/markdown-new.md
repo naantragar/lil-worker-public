@@ -29,5 +29,6 @@
 
 - По умолчанию: `--method auto` (дешевле всего, обычно достаточно)
 - `--method browser`: только если страница пустая без JS или SPA-приложение
-- `--retain-images false`: для конспектов и смысловых выжимок
-- `--retain-images true`: если картинки важны (инструкции, схемы, примеры)
+- no `--retain-images` flag (default): for summaries and gists
+- `--retain-images` (bare flag, no value): when images matter (instructions, diagrams, examples).
+  *(Was `--retain-images false|true`; the script takes no value — `action="store_true"`.)*
