@@ -1336,11 +1336,21 @@ async def _deliver_rich(message: Message, md_text: str, *, attempts: int,
     return "flooded"
 
 
+_DETAILS_OPEN_RE = re.compile(r"<details>\s*<summary>(.*?)</summary>", re.S)
+
+
+def _old_path_html(md_text: str) -> str:
+    """The fallback converter escapes unknown tags, so a <details> block would show as literal
+    «&lt;details&gt;». On that path the block is simply unfolded under a bold title."""
+    md_text = _DETAILS_OPEN_RE.sub(lambda m: f"\n**{m.group(1).strip()}:**\n", md_text)
+    return markdown_to_telegram_html(md_text.replace("</details>", ""))
+
+
 async def send_answer(message: Message, md_text: str):
     """The answer, from the model's Markdown. Rich message first; if Telegram REJECTS it (an old
     limit, 500 blocks, a markup it refuses), that part goes the old HTML way. Never raises."""
     if RICH_OFF_FILE.exists():
-        await send_long_message(message, markdown_to_telegram_html(md_text))
+        await send_long_message(message, _old_path_html(md_text))
         return
     for part in split_message(md_text, RICH_LIMIT):
         if not part.strip():
@@ -1348,7 +1358,7 @@ async def send_answer(message: Message, md_text: str):
         status = await _deliver_rich(message, part, attempts=FLOOD_ATTEMPTS)
         if status == "rejected":
             logger.warning(f"Rich rejected, sending this {len(part)}-char part the old way")
-            await send_long_message(message, markdown_to_telegram_html(part))
+            await send_long_message(message, _old_path_html(part))
         elif status != "sent":
             logger.error(f"Dropped a {len(part)}-char part of the answer ({status})")
 
@@ -1422,6 +1432,26 @@ def _looks_like_final_answer(text: str) -> bool:
         "что в итоге",
         "что получилось",
     ))
+
+
+def _compose_results(results: list[str]) -> str:
+    """One answer from every `result` of a turn (several when background agents/tasks woke the
+    model again). Since 25.11.2026 all of them are kept - the real answer was sometimes the FIRST
+    and only «see above» came last. But glued in a row they read as a wall: «part A done … waiting
+    for the reviewer … the report» (owner, 10.12.2026: 8 results stitched at 05:10). Now the
+    LONGEST result is the answer, shown open; the last one too when it is substantial; the rest are
+    working notes, folded into a collapsible «Ход работы» block in their original order."""
+    if len(results) <= 1:
+        return results[0] if results else ""
+    main = {max(range(len(results)), key=lambda i: len(results[i]))}
+    if len(results[-1].strip()) >= 500:
+        main.add(len(results) - 1)
+    shown = "\n\n".join(results[i] for i in sorted(main))
+    notes = [results[i].strip() for i in range(len(results)) if i not in main]
+    if not notes:
+        return shown
+    return (f"{shown}\n\n<details><summary>Ход работы ({len(notes)})</summary>\n\n"
+            + "\n\n".join(notes) + "\n\n</details>")
 
 
 def format_claude_tool_prelude(text: str) -> str:
@@ -2460,7 +2490,7 @@ async def run_claude_streaming(
                 _r = event.get("result", "") or ""
                 if _r.strip() and (not _results or _results[-1] != _r):
                     _results.append(_r)
-                final_result = "\n\n".join(_results)
+                final_result = _compose_results(_results)
                 if len(_results) > 1:
                     logger.info(f"Turn produced {len(_results)} results; delivering all of them")
                 new_session_id = event.get("session_id")
@@ -3926,6 +3956,13 @@ async def main():
         return
 
     validate_startup = "--validate-startup" in os.sys.argv
+    # Group restart (restart_when_idle.sh) asks every bot to start without its own «запущен» message
+    # and sends ONE summary into the main bot's chat instead (owner, 10.12.2026: seven bots, seven
+    # identical messages). Popped at once so it never leaks into a turn's children: a restart that
+    # turn starts later must announce itself normally. A bot started any other way (crash recovery
+    # by cron, instance.sh by hand, a server boot) still announces itself - that is the only sign a
+    # lone bot came back.
+    quiet_start = os.environ.pop("KREVETKA_QUIET_START", "") == "1"
 
     # Write own PID file — reliable even when run.sh gets killed mid-restart
     pid_file = DATA_DIR / "lil_worker.pid"
@@ -4016,7 +4053,9 @@ async def main():
             restart_reason_file.unlink()
         except Exception:
             pass
-    for uid in ALLOWED_USERS:
+    if quiet_start:
+        logger.info("startup notification skipped: group restart, restart_when_idle.sh sends the summary")
+    for uid in ([] if quiet_start else ALLOWED_USERS):
         try:
             # parse_mode=None: this text is whatever I wrote into restart_reason.txt, and I write it
             # as plain prose. The Bot's default is HTML, so one file path with `<n>` in it made
@@ -4028,6 +4067,14 @@ async def main():
             # Still never fatal — a failed notification must not stop the bot from starting — but it
             # is logged now. A silent pass here is indistinguishable from a dead bot.
             logger.warning(f"startup notification to {uid} failed: {type(e).__name__}: {e}")
+    # Proof for restart_when_idle.sh that THIS start got as far as Telegram (a live pid alone only
+    # proves python imported). A quiet start has sent nothing, so it asks Telegram who it is first.
+    try:
+        if quiet_start:
+            await bot.get_me()
+        (DATA_DIR / "startup_ok").write_text(f"{os.getpid()} {int(time.time())}\n")
+    except Exception as e:
+        logger.warning(f"startup_ok not written: {type(e).__name__}: {e}")
 
     # PRIMARY liveness: load-immune OS-thread heartbeat (stamps HEARTBEAT_FILE). Started before the
     # first heavy work and kept alive for the whole run; run.sh trusts this for "process alive".

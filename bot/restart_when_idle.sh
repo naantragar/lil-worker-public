@@ -50,6 +50,60 @@ if [ "$PPID" = 1 ]; then
   fi
 fi
 
+# ONE summary instead of a «запущен» from every bot (owner, 10.12.2026). Every bot restarted from
+# here starts quiet (krevetka.py pops the flag at once, so it never reaches a turn); at the end one
+# message goes to the main bot's chat with the main token: who came back, who was busy, who did not
+# start, whether the main bot was rolled back. A bot started any other way still announces itself.
+# «Up» means the bot itself confirmed it reached Telegram (it writes <data dir>/startup_ok after
+# get_me), not just a live pid: python can be alive and still die before polling.
+# The reason is the MAIN bot's restart_reason.txt, read right before main is restarted (main
+# deletes it on start) and shown only when main was restarted in this run; otherwise the file is
+# left for main's own next start.
+export KREVETKA_QUIET_START=1
+REASON=""; ROLLED=""
+UP=(); SLOW=(); BUSY=(); FAILED=()
+STARTUP_WAIT=${STARTUP_WAIT:-90}
+
+read_reason() {  # first 1500 CHARACTERS, never a cut UTF-8 letter (Telegram rejects the whole text)
+  python3 -c 'import sys
+try: print(open(sys.argv[1], encoding="utf-8", errors="ignore").read()[:1500].strip())
+except OSError: pass' "$DIR/restart_reason.txt" 2>/dev/null
+}
+
+datadir() { [ "$1" = main ] && echo "$DIR" || echo "$DIR/instances/$1"; }
+
+env_get() {  # read ONE key from bot/.env without sourcing it
+  local v; v="$(grep -E "^$1=" "$DIR/.env" 2>/dev/null | tail -n1 | cut -d= -f2-)"
+  v="${v%$'\r'}"; v="${v%\"}"; v="${v#\"}"; printf '%s' "$v"
+}
+
+send_summary() {
+  local total=$(( ${#UP[@]} + ${#SLOW[@]} + ${#BUSY[@]} + ${#FAILED[@]} )) head msg token chat i text
+  [ "$total" -gt 0 ] || return 0
+  head="🔄 Перезапуск: ${#UP[@]} из $total подняты"
+  [ ${#UP[@]} -gt 0 ] && head+=$'\n'"✅ ${UP[*]}"
+  [ ${#SLOW[@]} -gt 0 ] && head+=$'\n'"⚠️ ${SLOW[*]} - процесс жив, но связь с Telegram не подтвердил за ${STARTUP_WAIT} с"
+  [ ${#BUSY[@]} -gt 0 ] && head+=$'\n'"⏳ ${BUSY[*]} - заняты ходом, не тронуты (ждал $(( (MAX_WAIT + 59) / 60 )) мин)"
+  [ ${#FAILED[@]} -gt 0 ] && head+=$'\n'"❌ ${FAILED[*]} - не запустились"
+  [ -n "$ROLLED" ] && head+=$'\n'"↩️ main упал на старте и откачен на bot/backups/last_good"
+  msg="$head"
+  [ -n "$REASON" ] && msg+=$'\n\n'"$REASON"
+  if [ "${DRY:-0}" = 1 ]; then printf '%s\n' "$msg"; return 0; fi
+  token="$(env_get TELEGRAM_BOT_TOKEN)"
+  chat="$(env_get ALLOWED_USERS | cut -d, -f1 | tr -d ' ')"
+  if [ -z "$token" ] || [ -z "$chat" ]; then log "summary NOT sent: no token or chat in bot/.env"; return 0; fi
+  for i in 1 2 3; do   # token never on a command line (curl -K from stdin), as boot_notice.sh
+    text="$msg"; [ "$i" = 3 ] && text="$head"   # last try without the free text, in case IT is refused
+    if printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" \
+       | timeout 20 curl -s -f -o /dev/null -K - --data-urlencode "chat_id=$chat" \
+                         --data-urlencode "text=$text"; then
+      log "summary sent (try $i): up=${UP[*]} slow=${SLOW[*]} busy=${BUSY[*]} failed=${FAILED[*]}"; return 0
+    fi
+    [ "$i" -lt 3 ] && sleep 10
+  done
+  log "summary NOT sent after 3 tries: up=${UP[*]} slow=${SLOW[*]} busy=${BUSY[*]} failed=${FAILED[*]}"
+}
+
 in_scope() {   # run "${@:2}" in a fresh transient scope; plainly only if systemd-run is missing
   # (no `|| fallback` on the exit code: a failing restart would then run twice)
   if command -v systemd-run >/dev/null; then
@@ -73,22 +127,61 @@ wait_idle() {   # $1 = name; returns 0 once idle IDLE_SEC in a row, 1 on MAX_WAI
   return 1
 }
 
-for name in "$@"; do
+# Every bot is handled in PARALLEL since 10.12.2026 (owner): each waits for its OWN 20 s of idleness
+# and restarts on its own, so a full run takes ~one bot's time (~40-60 s) instead of the sum
+# (~3.5 min for seven). Safe only because instance.sh matches its process exactly (anchored
+# pattern, same day) - before that, restarting twin also killed twin2 and twin3. Each worker writes
+# its verdict to $RES/<name>; main also writes the reason and the rollback flag there.
+RES="$(mktemp -d /tmp/krevetka-restart-XXXXXX)"
+
+restart_one() {   # $1 = name; runs in a background subshell
+  local name=$1 okfile state waited pid
   if ! wait_idle "$name"; then
     log "$name: still busy after ${MAX_WAIT}s - NOT restarted"
-    continue
+    echo busy > "$RES/$name"; return
   fi
+  okfile="$(datadir "$name")/startup_ok"
+  rm -f "$okfile"
   if [ "$name" = main ]; then
+    read_reason > "$RES/reason"
+    rm -f "$DIR/restart_rolled_back"
     in_scope main "$DIR/restart_crab.sh"
+    [ -f "$DIR/restart_rolled_back" ] && touch "$RES/rolled" && rm -f "$DIR/restart_rolled_back"
   else
     (cd "$DIR" && in_scope "$name" ./instance.sh restart "$name" >/dev/null 2>&1)
   fi
-  ok=""
-  for _ in 1 2 3 4 5 6 7 8 9 10; do   # the pid file can lag the start by a few seconds
-    sleep 3
+  state=dead; waited=0
+  while [ $waited -lt "$STARTUP_WAIT" ]; do   # pid file and Telegram both take a few seconds
+    sleep 3; waited=$((waited + 3))
     pid=$(cat "$(pidfile "$name")" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then ok=1; break; fi
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      state=alive
+      [ "$(cut -d' ' -f1 "$okfile" 2>/dev/null)" = "$pid" ] && { state=ok; break; }
+    else
+      state=dead
+    fi
   done
-  if [ -n "$ok" ]; then log "$name: restarted, pid $pid"
-  else log "$name: restart FAILED - not running after 30s"; fi
+  case $state in
+    ok)    log "$name: restarted, pid $pid, Telegram confirmed" ;;
+    alive) log "$name: pid $pid alive but no startup_ok after ${STARTUP_WAIT}s" ;;
+    *)     log "$name: restart FAILED - not running after ${STARTUP_WAIT}s" ;;
+  esac
+  echo "$state" > "$RES/$name"
+}
+
+NAMES=()   # a name given twice must not get two workers racing on one bot
+for name in "$@"; do [[ " ${NAMES[*]} " == *" $name "* ]] || NAMES+=("$name"); done
+for name in "${NAMES[@]}"; do restart_one "$name" & done
+wait
+for name in "${NAMES[@]}"; do   # verdicts in the order the names were given
+  case "$(cat "$RES/$name" 2>/dev/null)" in
+    ok)    UP+=("$name") ;;
+    alive) SLOW+=("$name") ;;
+    busy)  BUSY+=("$name") ;;
+    *)     FAILED+=("$name") ;;
+  esac
 done
+REASON="$(cat "$RES/reason" 2>/dev/null)"
+[ -f "$RES/rolled" ] && ROLLED=1
+rm -rf "$RES"
+send_summary

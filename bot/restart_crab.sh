@@ -34,5 +34,6 @@ sleep 5
 if ! kill -0 "$NEWPID" 2>/dev/null; then
   echo "$(date) [restart_crab] new bot died on startup -> rolling back to last_good" >> lil_worker.log
   cp backups/last_good/krevetka.py krevetka.py 2>/dev/null
+  date +%s > restart_rolled_back     # read (and removed) by restart_when_idle.sh for its summary
   start_bot
 fi

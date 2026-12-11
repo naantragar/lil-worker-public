@@ -106,8 +106,11 @@ cmd_start() {
     return 0
   fi
 
-  # Чистим возможные осиротевшие процессы этого инстанса
-  pkill -f "$BOT --instance-tag $name" 2>/dev/null
+  # Чистим возможные осиротевшие процессы этого инстанса.
+  # The pattern is ANCHORED with `$` everywhere in this file (10.12.2026): unanchored,
+  # «--instance-tag twin» also matched twin2 and twin3, so restarting twin SIGTERM'd (and pkill -9'd)
+  # both of them mid-turn, and cmd_running took a live twin2 as proof that a dead twin was up.
+  pkill -f "$BOT --instance-tag $name\$" 2>/dev/null
   sleep 0.3
 
   # Экспортируем переменные инстанса в окружение; bot.py читает bot/.env
@@ -135,7 +138,7 @@ cmd_running() {
     return 0
   fi
   # fallback: ищем по уникальному маркеру в cmdline
-  pgrep -f "$BOT --instance-tag $name" >/dev/null 2>&1
+  pgrep -f "$BOT --instance-tag $name\$" >/dev/null 2>&1
 }
 
 cmd_stop() {
@@ -148,9 +151,9 @@ cmd_stop() {
     kill "$(cat "$pidf")" 2>/dev/null && stopped=true
   fi
   rm -f "$pidf"
-  pkill -f "$BOT --instance-tag $name" 2>/dev/null && stopped=true
+  pkill -f "$BOT --instance-tag $name\$" 2>/dev/null && stopped=true
   sleep 0.5
-  pkill -9 -f "$BOT --instance-tag $name" 2>/dev/null
+  pkill -9 -f "$BOT --instance-tag $name\$" 2>/dev/null
   # Чистим tmux runtime инстанса
   tmux kill-session -t "${name}_runtime" 2>/dev/null
 
